@@ -4,11 +4,22 @@ Bot de Discord em Python com comandos slash, moderação e histórico de advert�
 
 ## O que ele faz
 
-- `/ajuda`, `/ping`, `/servidor`, `/usuario` e `/avatar`.
+- `/ping`, `/servidor`, `/usuario`, `/avatar`, `/regras`, `/dado`, `/moeda` e `/escolher`.
+- `/testboasvindas` envia uma prévia da mensagem no canal configurado, sem precisar de uma segunda conta.
+- `/enviarregras` publica um embed organizado com as regras no canal definido por `RULES_CHANNEL_ID`.
+- `/painelticket` publica um painel com botão para abrir tickets privados.
 - `/limpar` para apagar de 1 a 100 mensagens.
 - `/avisar` e `/avisos` para registrar e consultar advertências.
 - `/expulsar` e `/banir` com verificação de hierarquia de cargos.
+- `/desbanir`, `/silenciar`, `/dessilenciar`, `/trancar`, `/destrancar` e `/slowmode`.
+- `/sorteio` cria um sorteio com prêmio, quantidade de vencedores, botão de participação, lista de participantes e encerramento automático.
 - Logs opcionais de moderação em um canal configurado.
+- Logs de entrada, saída e mensagens apagadas no mesmo `MOD_LOG_CHANNEL_ID`.
+- Mensagem de boas-vindas com embed, avatar, contador de membros e botão opcional para regras.
+- Filtro opcional de links e palavras, anti-spam com timeout e alerta de possível raid.
+- Sistema de verificação por botão, configurado no próprio Discord com `/configurarverificacao`.
+- Canal de música exclusivo para verificados, fila e comandos de tocar, listar, pular e sair.
+- Sistema AFK configurável para mover membros inativos, com isenção automática do canal de música.
 - Respostas de erro amigáveis e dados persistentes em `data/bot.db`.
 
 ## 1. Criar o bot no Discord
@@ -16,7 +27,7 @@ Bot de Discord em Python com comandos slash, moderação e histórico de advert�
 1. Abra o [Discord Developer Portal](https://discord.com/developers/applications) e clique em **New Application**.
 2. Dê um nome ao aplicativo e entre na área **Bot**.
 3. Clique em **Reset Token**, copie o token e guarde-o. Nunca publique esse token nem o envie para outra pessoa.
-4. Em **Bot > Privileged Gateway Intents**, ative **Server Members Intent**. O código precisa dessa intenção para trabalhar corretamente com membros.
+4. Em **Bot > Privileged Gateway Intents**, ative **Server Members Intent** e **Message Content Intent**.
 5. Vá em **OAuth2 > URL Generator**.
 6. Em scopes, marque `bot` e `applications.commands`.
 7. Em permissões do bot, escolha pelo menos: **View Channels**, **Send Messages**, **Embed Links**, **Read Message History**, **Manage Messages**, **Kick Members** e **Ban Members**. Para segurança, prefira convidá-lo com apenas as permissões que você realmente usará.
@@ -46,12 +57,100 @@ Abra `.env` e preencha:
 DISCORD_TOKEN=seu_token_real
 DISCORD_GUILD_ID=id_do_servidor_de_testes
 MOD_LOG_CHANNEL_ID=id_do_canal_de_logs
-BOT_STATUS=Use /ajuda
+MEMBER_ROLE_ID=id_do_cargo_de_membro
+BOT_STATUS=Use /regras
 ```
 
 Para copiar IDs no Discord, ative **Configurações de usuário > Avançado > Modo desenvolvedor**, depois clique com o botão direito no servidor ou canal e use **Copiar ID**.
 
 `DISCORD_GUILD_ID` é opcional, mas recomendado durante o desenvolvimento: os comandos aparecem quase imediatamente no servidor indicado. Sem ele, o bot registra comandos globais, que podem levar algum tempo para aparecer.
+
+`MEMBER_ROLE_ID` é o ID do cargo que poderá usar os comandos públicos de membro. Moderadores e administradores continuam liberados. Se a variável ficar vazia, os comandos públicos ficam disponíveis para todos os membros.
+
+### Verificação por cargo e canal
+
+Depois que o bot estiver online, um administrador ou membro com **Gerenciar servidor** deve usar:
+
+```text
+/configurarverificacao canal:#verificacao cargo:@Membro
+```
+
+O bot publicará um painel com o botão **Verificar-se**, salvará a configuração no SQLite e bloqueará a visualização dos demais canais para `@everyone`, liberando-os para o cargo escolhido após o clique. O canal de verificação continua visível para quem ainda não tem o cargo. O cargo do bot precisa estar acima do cargo escolhido e o bot precisa de **Gerenciar cargos** e **Gerenciar canais**.
+
+Se `TICKET_CATEGORY_ID` estiver configurado, a categoria de tickets e seus canais serão preservados para não expor tickets privados. Ao usar a verificação, a configuração salva no Discord passa a definir o cargo dos comandos públicos; `MEMBER_ROLE_ID` continua como alternativa caso a verificação ainda não tenha sido configurada.
+
+### Música e AFK
+
+Depois de configurar a verificação, um administrador pode configurar o canal de voz exclusivo para membros verificados:
+
+```text
+/configurarmusica canal:#Sala de Música
+```
+
+O bot aplicará as permissões no canal. Para usar a música, o membro verificado entra nessa sala e usa, por exemplo:
+
+```text
+/musica acao:Tocar busca:lofi hip hop
+/musica acao:Fila
+/musica acao:Pular
+/musica acao:Parar e sair
+```
+
+O campo `busca` aceita um link ou uma pesquisa. Para configurar o canal AFK e o tempo de inatividade:
+
+```text
+/configurarafk canal:#AFK minutos:5
+```
+
+O bot move membros inativos das outras chamadas para o canal AFK. Ele não move administradores e nunca move ninguém que esteja no canal de música. O bot precisa de **Conectar**, **Falar**, **Mover membros** e **Gerenciar canais**. O Railway instalará `PyNaCl` e `yt-dlp`; o FFmpeg deve estar disponível no ambiente de execução.
+
+### Proteções automáticas
+
+Ative **Message Content Intent** na área **Bot > Privileged Gateway Intents**. Ele é necessário para detectar links, palavras bloqueadas, spam e conteúdo de mensagens apagadas. O `MOD_LOG_CHANNEL_ID` já existente será usado pelos logs de moderação, entrada, saída, filtros e anti-raid.
+
+No Railway, você pode configurar:
+
+```env
+BLOCKED_WORDS=palavra1,palavra2
+SPAM_MESSAGE_LIMIT=6
+SPAM_WINDOW_SECONDS=8
+SPAM_TIMEOUT_MINUTES=10
+RAID_JOIN_LIMIT=5
+RAID_WINDOW_SECONDS=30
+```
+
+Para ativar as boas-vindas, configure também:
+
+```env
+WELCOME_CHANNEL_ID=id_do_canal_de_boas_vindas
+RULES_CHANNEL_ID=id_do_canal_de_regras
+WELCOME_IMAGE_URL=https://site.com/sua-imagem.gif
+WELCOME_IMAGE_FILE=assets/welcome.gif
+```
+
+`RULES_CHANNEL_ID` é opcional. Se estiver preenchido, o embed terá um botão **Ler as regras**.
+`WELCOME_IMAGE_URL` também é opcional e aceita um link público direto para `.png`, `.jpg`, `.webp` ou `.gif`. A imagem aparece na parte inferior do embed.
+Você também pode criar a pasta `assets` no projeto e colocar nela `welcome.gif` ou outra imagem. Com `WELCOME_IMAGE_FILE=assets/welcome.gif`, o bot anexará o arquivo diretamente na mensagem. A imagem local tem prioridade sobre `WELCOME_IMAGE_URL`.
+
+O anti-raid apenas alerta no canal de logs; ele não expulsa membros automaticamente. Isso evita punições acidentais durante uma entrada legítima de pessoas no servidor.
+
+### Permissões dos comandos de moderação
+
+- `/limpar`, `/avisar` e `/avisos`: **Manage Messages**.
+- `/silenciar` e `/dessilenciar`: **Moderate Members**.
+- `/expulsar`: **Kick Members**.
+- `/banir` e `/desbanir`: **Ban Members**.
+- `/trancar`, `/destrancar` e `/slowmode`: **Manage Channels**.
+
+### Sorteios
+
+Moderadores podem usar `/sorteio` preenchendo `premio`, `vencedores` e `duracao` em minutos. O bot publica o painel, registra cada participação uma única vez, mostra a lista por botão e encerra automaticamente mesmo depois de reiniciar, desde que o banco persistente esteja disponível.
+
+### Sistema de tickets
+
+Configure `TICKET_CATEGORY_ID` com o ID da categoria onde os tickets serão criados e `TICKET_SUPPORT_ROLE_ID` com o ID do cargo de suporte. Use `/painelticket` em um canal de atendimento; o bot publicará um painel com botão, criará um canal privado por usuário, impedirá tickets duplicados e permitirá fechar o ticket por botão. `TICKET_IMAGE_FILE=assets/ticket.png` ou `TICKET_IMAGE_URL` adiciona uma imagem ao painel.
+
+O cargo do bot deve ficar acima dos membros que ele irá moderar. O silêncio usa o recurso nativo de timeout do Discord e aceita de 1 a 40320 minutos.
 
 ## 3. Executar
 
@@ -59,7 +158,7 @@ Para copiar IDs no Discord, ative **Configurações de usuário > Avançado > Mo
 python bot.py
 ```
 
-Se aparecer `Online como ...`, abra o Discord e teste `/ping` ou `/ajuda`. O arquivo `data/bot.db` será criado automaticamente.
+Se aparecer `Online como ...`, abra o Discord e teste `/ping` ou `/regras`. O arquivo `data/bot.db` será criado automaticamente.
 
 ## 4. Manter online
 
@@ -90,6 +189,16 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now discord-bot
 sudo journalctl -u discord-bot -f
 ```
+
+## 5. Publicar no Railway
+
+1. Crie um repositório privado no [GitHub](https://github.com/new) e envie `bot.py`, `requirements.txt`, `Procfile` e `.gitignore`. Não envie `.env`, `.venv` nem a pasta `data`.
+2. Entre em [railway.com](https://railway.com/) com o GitHub e escolha **New Project > Deploy from GitHub Repo**.
+3. Selecione o repositório do bot. O arquivo `Procfile` informa ao Railway que o processo deve executar `python bot.py`.
+4. Em **Variables**, crie `DISCORD_TOKEN`, `DISCORD_GUILD_ID`, `MOD_LOG_CHANNEL_ID`, `MEMBER_ROLE_ID` e `BOT_STATUS`. Cole o token somente nessa área secreta.
+5. Faça o deploy e confira os logs. Quando aparecer `Online como ...`, o bot está conectado.
+
+O SQLite funciona para começar, mas o armazenamento local do serviço pode ser perdido em um novo deploy. Para manter os sorteios e advertências em produção, use um volume persistente ou migre o banco para PostgreSQL.
 
 ## Segurança e melhorias futuras
 
