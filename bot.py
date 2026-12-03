@@ -3,7 +3,7 @@ from __future__ import annotations
 import logging
 import os
 import random
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 import aiosqlite
@@ -130,7 +130,7 @@ async def send_mod_log(guild: discord.Guild, title: str, description: str, color
 async def ajuda(interaction: discord.Interaction) -> None:
     embed = discord.Embed(title="Comandos do bot", color=discord.Color.blurple())
     embed.add_field(name="Informação", value="`/ping`, `/servidor`, `/usuario`, `/avatar`", inline=False)
-    embed.add_field(name="Moderação", value="`/limpar`, `/avisar`, `/avisos`, `/expulsar`, `/banir`, `/sorteio`", inline=False)
+    embed.add_field(name="Moderação", value="`/limpar`, `/avisar`, `/avisos`, `/expulsar`, `/banir`, `/desbanir`, `/silenciar`, `/dessilenciar`, `/trancar`, `/destrancar`, `/slowmode`, `/sorteio`", inline=False)
     embed.set_footer(text="Comandos de moderação exigem a permissão apropriada.")
     await interaction.response.send_message(embed=embed, ephemeral=True)
 
@@ -267,6 +267,83 @@ async def banir(interaction: discord.Interaction, membro: discord.Member, motivo
     await membro.ban(reason=f"{interaction.user}: {motivo}", delete_message_seconds=0)
     await interaction.response.send_message(f"{membro} foi banido. Motivo: {motivo}")
     await send_mod_log(interaction.guild, "Membro banido", f"Membro: {membro}\nModerador: {interaction.user.mention}\nMotivo: {motivo}", discord.Color.dark_red())
+
+
+@bot.tree.command(name="desbanir", description="Remove o banimento de um usuário pelo ID")
+@app_commands.describe(usuario_id="ID numérico do usuário banido")
+@app_commands.checks.has_permissions(ban_members=True)
+async def desbanir(interaction: discord.Interaction, usuario_id: str) -> None:
+    if not interaction.guild or not usuario_id.isdigit():
+        await interaction.response.send_message("Informe um ID numérico válido.", ephemeral=True)
+        return
+    user = discord.Object(id=int(usuario_id))
+    try:
+        ban_entry = await interaction.guild.fetch_ban(user)
+    except discord.NotFound:
+        await interaction.response.send_message("Esse usuário não está banido ou o ID está incorreto.", ephemeral=True)
+        return
+    await interaction.guild.unban(ban_entry.user, reason=f"Desbanido por {interaction.user}")
+    await interaction.response.send_message(f"O usuário **{ban_entry.user}** foi desbanido.")
+    await send_mod_log(interaction.guild, "Membro desbanido", f"Usuário: {ban_entry.user}\nModerador: {interaction.user.mention}", discord.Color.green())
+
+
+@bot.tree.command(name="silenciar", description="Impede um membro de falar temporariamente")
+@app_commands.describe(membro="Membro que será silenciado", duracao="Duração em minutos, de 1 a 40320", motivo="Motivo do silêncio")
+@app_commands.checks.has_permissions(moderate_members=True)
+async def silenciar(interaction: discord.Interaction, membro: discord.Member, duracao: app_commands.Range[int, 1, 40320], motivo: str = "Não informado") -> None:
+    if membro.top_role >= interaction.user.top_role and interaction.user != interaction.guild.owner:
+        await interaction.response.send_message("Seu cargo precisa estar acima do cargo do membro.", ephemeral=True)
+        return
+    if membro.top_role >= interaction.guild.me.top_role:
+        await interaction.response.send_message("Meu cargo precisa estar acima do cargo desse membro.", ephemeral=True)
+        return
+    until = discord.utils.utcnow() + timedelta(minutes=duracao)
+    await membro.timeout(until, reason=f"{interaction.user}: {motivo}")
+    await interaction.response.send_message(f"{membro.mention} foi silenciado por **{duracao} minutos**. Motivo: {motivo}")
+    await send_mod_log(interaction.guild, "Membro silenciado", f"Membro: {membro.mention}\nModerador: {interaction.user.mention}\nDuração: {duracao} min\nMotivo: {motivo}", discord.Color.orange())
+
+
+@bot.tree.command(name="dessilenciar", description="Remove o silêncio temporário de um membro")
+@app_commands.describe(membro="Membro que será dessilenciado")
+@app_commands.checks.has_permissions(moderate_members=True)
+async def dessilenciar(interaction: discord.Interaction, membro: discord.Member) -> None:
+    await membro.timeout(None, reason=f"Dessilenciado por {interaction.user}")
+    await interaction.response.send_message(f"O silêncio de {membro.mention} foi removido.")
+    await send_mod_log(interaction.guild, "Membro dessilenciado", f"Membro: {membro.mention}\nModerador: {interaction.user.mention}", discord.Color.green())
+
+
+@bot.tree.command(name="trancar", description="Impede membros comuns de enviar mensagens neste canal")
+@app_commands.checks.has_permissions(manage_channels=True)
+async def trancar(interaction: discord.Interaction) -> None:
+    if not isinstance(interaction.channel, discord.TextChannel):
+        await interaction.response.send_message("Este comando só funciona em canal de texto.", ephemeral=True)
+        return
+    await interaction.channel.set_permissions(interaction.guild.default_role, send_messages=False, reason=f"Trancado por {interaction.user}")
+    await interaction.response.send_message("Canal trancado. Apenas cargos com permissão específica poderão falar.")
+    await send_mod_log(interaction.guild, "Canal trancado", f"Canal: {interaction.channel.mention}\nModerador: {interaction.user.mention}", discord.Color.red())
+
+
+@bot.tree.command(name="destrancar", description="Permite novamente mensagens de membros comuns")
+@app_commands.checks.has_permissions(manage_channels=True)
+async def destrancar(interaction: discord.Interaction) -> None:
+    if not isinstance(interaction.channel, discord.TextChannel):
+        await interaction.response.send_message("Este comando só funciona em canal de texto.", ephemeral=True)
+        return
+    await interaction.channel.set_permissions(interaction.guild.default_role, send_messages=None, reason=f"Destrancado por {interaction.user}")
+    await interaction.response.send_message("Canal destrancado.")
+    await send_mod_log(interaction.guild, "Canal destrancado", f"Canal: {interaction.channel.mention}\nModerador: {interaction.user.mention}", discord.Color.green())
+
+
+@bot.tree.command(name="slowmode", description="Define o modo lento de um canal")
+@app_commands.describe(segundos="Segundos entre mensagens, de 0 a 21600")
+@app_commands.checks.has_permissions(manage_channels=True)
+async def slowmode(interaction: discord.Interaction, segundos: app_commands.Range[int, 0, 21600]) -> None:
+    if not isinstance(interaction.channel, discord.TextChannel):
+        await interaction.response.send_message("Este comando só funciona em canal de texto.", ephemeral=True)
+        return
+    await interaction.channel.edit(slowmode_delay=segundos, reason=f"Modo lento alterado por {interaction.user}")
+    await interaction.response.send_message(f"Modo lento definido para **{segundos} segundos**.")
+    await send_mod_log(interaction.guild, "Modo lento alterado", f"Canal: {interaction.channel.mention}\nModerador: {interaction.user.mention}\nSegundos: {segundos}", discord.Color.blue())
 
 
 @bot.tree.error
