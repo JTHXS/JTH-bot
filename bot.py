@@ -164,6 +164,15 @@ class Database:
                     PRIMARY KEY (giveaway_id, user_id)
                 )
             """)
+            await db.execute("""
+                CREATE TABLE IF NOT EXISTS verification_configs (
+                    guild_id INTEGER PRIMARY KEY,
+                    channel_id INTEGER NOT NULL,
+                    role_id INTEGER NOT NULL,
+                    message_id INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL
+                )
+            """)
             await db.commit()
 
     async def add_warning(self, guild_id: int, user_id: int, moderator_id: int, reason: str) -> int:
@@ -285,6 +294,23 @@ class Database:
             )
             return await cursor.fetchone()
 
+    async def set_verification_config(self, guild_id: int, channel_id: int, role_id: int, message_id: int) -> None:
+        async with aiosqlite.connect(self.path) as db:
+            await db.execute(
+                "INSERT INTO verification_configs (guild_id, channel_id, role_id, message_id, created_at) VALUES (?, ?, ?, ?, ?) "
+                "ON CONFLICT(guild_id) DO UPDATE SET channel_id = excluded.channel_id, role_id = excluded.role_id, message_id = excluded.message_id",
+                (guild_id, channel_id, role_id, message_id, utc_now()),
+            )
+            await db.commit()
+
+    async def get_verification_config(self, guild_id: int) -> Optional[tuple]:
+        async with aiosqlite.connect(self.path) as db:
+            cursor = await db.execute(
+                "SELECT guild_id, channel_id, role_id, message_id FROM verification_configs WHERE guild_id = ?",
+                (guild_id,),
+            )
+            return await cursor.fetchone()
+
 class ProBot(commands.Bot):
     def __init__(self) -> None:
         super().__init__(command_prefix="!", intents=intents, help_command=None)
@@ -300,6 +326,7 @@ class ProBot(commands.Bot):
         await self.db.setup()
         self.add_view(TicketPanelView())
         self.add_view(TicketCloseView())
+        self.add_view(VerificationView())
         for giveaway in await self.db.get_active_giveaways():
             if giveaway[3]:
                 self.add_view(GiveawayView(giveaway[0]), message_id=giveaway[3])
@@ -566,6 +593,38 @@ class TicketCloseView(discord.ui.View):
         await send_mod_log(interaction.guild, "Ticket fechado", f"Canal: {interaction.channel.mention}\nResponsável: {interaction.user.mention}", discord.Color.dark_grey())
 
 
+class VerificationView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.button(label="Verificar-se", emoji="✅", style=discord.ButtonStyle.success, custom_id="verification:verify")
+    async def verify(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        if not interaction.guild or not isinstance(interaction.user, discord.Member):
+            await interaction.response.send_message("Este botão só funciona dentro de um servidor.", ephemeral=True)
+            return
+        config = await bot.db.get_verification_config(interaction.guild.id)
+        if not config:
+            await interaction.response.send_message("A verificação ainda não foi configurada neste servidor.", ephemeral=True)
+            return
+        role = interaction.guild.get_role(config[2])
+        if role is None:
+            await interaction.response.send_message("O cargo de verificação configurado não existe mais. Peça ajuda à equipe.", ephemeral=True)
+            return
+        if role in interaction.user.roles:
+            await interaction.response.send_message("Você já está verificado e já possui acesso aos canais liberados.", ephemeral=True)
+            return
+        if interaction.guild.me and role >= interaction.guild.me.top_role:
+            await interaction.response.send_message("A equipe precisa colocar o cargo do bot acima do cargo de verificação.", ephemeral=True)
+            return
+        try:
+            await interaction.user.add_roles(role, reason="Verificação pelo painel do servidor")
+        except discord.Forbidden:
+            await interaction.response.send_message("Não consegui entregar o cargo. Verifique a hierarquia e a permissão Gerenciar Cargos do bot.", ephemeral=True)
+            return
+        await interaction.response.send_message(f"✅ Verificação concluída! Você recebeu {role.mention} e os canais liberados devem aparecer agora.", ephemeral=True)
+        await send_mod_log(interaction.guild, "Membro verificado", f"Membro: {interaction.user.mention}\nCargo: {role.mention}", discord.Color.green())
+
+
 def giveaway_embed(prize: str, winner_count: int, ends_at: str, giveaway_id: int, ended: bool = False, winners: Optional[list[int]] = None) -> discord.Embed:
     if ended:
         winner_text = ", ".join(f"<@{user_id}>" for user_id in (winners or [])) or "Nenhum participante"
@@ -668,13 +727,15 @@ def is_moderator() -> app_commands.Check:
 
 def is_configured_member() -> app_commands.Check:
     async def predicate(interaction: discord.Interaction) -> bool:
-        if not MEMBER_ROLE_ID or not MEMBER_ROLE_ID.isdigit():
-            return True
         if not interaction.guild or not isinstance(interaction.user, discord.Member):
             return False
         if interaction.user.guild_permissions.manage_messages or interaction.user.guild_permissions.administrator:
             return True
-        role = interaction.guild.get_role(int(MEMBER_ROLE_ID))
+        config = await bot.db.get_verification_config(interaction.guild.id)
+        configured_role_id = config[2] if config else (int(MEMBER_ROLE_ID) if MEMBER_ROLE_ID and MEMBER_ROLE_ID.isdigit() else None)
+        if configured_role_id is None:
+            return True
+        role = interaction.guild.get_role(configured_role_id)
         return role is not None and role in interaction.user.roles
 
     return app_commands.check(predicate)
@@ -690,6 +751,81 @@ async def send_mod_log(guild: discord.Guild, title: str, description: str, color
             await channel.send(embed=embed)
         except discord.Forbidden:
             log.warning("Sem permissão para enviar logs no canal %s", channel.id)
+
+
+@bot.tree.command(name="configurarverificacao", description="Configura o canal e o cargo liberado após a verificação")
+@app_commands.checks.has_permissions(manage_guild=True)
+async def configurarverificacao(interaction: discord.Interaction, canal: discord.TextChannel, cargo: discord.Role) -> None:
+    if not interaction.guild or not interaction.guild.me:
+        await interaction.response.send_message("Este comando só funciona dentro de um servidor.", ephemeral=True)
+        return
+    if cargo.is_default() or cargo.managed:
+        await interaction.response.send_message("Escolha um cargo normal do servidor, não um cargo integrado.", ephemeral=True)
+        return
+    if cargo >= interaction.guild.me.top_role:
+        await interaction.response.send_message("Coloque o cargo do bot acima do cargo escolhido para que ele consiga entregá-lo.", ephemeral=True)
+        return
+    await interaction.response.defer(ephemeral=True)
+
+    old_config = await bot.db.get_verification_config(interaction.guild.id)
+    if old_config:
+        old_channel = interaction.guild.get_channel(old_config[1])
+        if isinstance(old_channel, discord.TextChannel) and old_config[3]:
+            try:
+                old_message = await old_channel.fetch_message(old_config[3])
+                await old_message.delete()
+            except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+                pass
+
+    panel = discord.Embed(
+        title="🔐 Verificação do servidor",
+        description=(
+            "Para liberar o acesso aos canais da comunidade, clique no botão abaixo.\n\n"
+            f"Após a verificação, você receberá o cargo {cargo.mention}."
+        ),
+        color=discord.Color.green(),
+    )
+    panel.set_footer(text="Se o botão não funcionar, procure a equipe do servidor.")
+    try:
+        message = await canal.send(embed=panel, view=VerificationView())
+    except discord.Forbidden:
+        await interaction.followup.send("Não consigo enviar mensagens nesse canal. Dê ao bot Ver Canal e Enviar Mensagens.", ephemeral=True)
+        return
+
+    await bot.db.set_verification_config(interaction.guild.id, canal.id, cargo.id, message.id)
+    changed = 0
+    skipped = 0
+    failed = 0
+    ticket_category_id = int(TICKET_CATEGORY_ID) if TICKET_CATEGORY_ID and TICKET_CATEGORY_ID.isdigit() else None
+    for target in interaction.guild.channels:
+        if target.id == canal.id:
+            try:
+                await target.set_permissions(interaction.guild.default_role, view_channel=True, send_messages=False, reason="Canal de verificação")
+                await target.set_permissions(cargo, view_channel=True, reason="Canal de verificação")
+                changed += 1
+            except (discord.Forbidden, discord.HTTPException):
+                failed += 1
+            continue
+        parent_id = getattr(target, "category_id", None)
+        if target.id == ticket_category_id or parent_id == ticket_category_id:
+            skipped += 1
+            continue
+        try:
+            await target.set_permissions(interaction.guild.default_role, view_channel=False, reason="Bloqueio até a verificação")
+            await target.set_permissions(cargo, view_channel=True, reason="Liberação após verificação")
+            changed += 1
+        except (discord.Forbidden, discord.HTTPException):
+            failed += 1
+
+    texto = (
+        f"✅ Verificação configurada em {canal.mention}. Cargo liberado: {cargo.mention}.\n"
+        f"Apliquei o bloqueio/liberação em {changed} canais/categorias."
+    )
+    if skipped:
+        texto += f" Pulei {skipped} canal(is) da categoria de tickets para não expor tickets privados."
+    if failed:
+        texto += f" Não consegui alterar {failed} canal(is); confira as permissões do bot."
+    await interaction.followup.send(texto, ephemeral=True)
 
 
 @bot.tree.command(name="regras", description="Exibe as regras do servidor")
