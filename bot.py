@@ -31,6 +31,59 @@ RAID_JOIN_LIMIT = max(3, int(os.getenv("RAID_JOIN_LIMIT", "5")))
 RAID_WINDOW_SECONDS = max(10, int(os.getenv("RAID_WINDOW_SECONDS", "30")))
 DB_PATH = "data/bot.db"
 
+RULES_TEXT = """**1. Respeito em primeiro lugar**
+Trate todos com educação. Não serão tolerados ataques pessoais, bullying, preconceito, racismo, xenofobia, homofobia, transfobia, misoginia ou discriminação.
+
+**2. Proibido causar brigas**
+Evite provocações e conflitos públicos. Procure a equipe de moderação quando houver um problema.
+
+**3. Nada de spam ou flood**
+Não envie mensagens repetidas, menções aleatórias, emojis em excesso ou conteúdo que atrapalhe o chat.
+
+**4. Divulgação somente com autorização**
+Não divulgue servidores, canais, sites, produtos ou serviços sem autorização da equipe.
+
+**5. Links suspeitos são proibidos**
+Não envie phishing, golpes, encurtadores suspeitos, arquivos desconhecidos ou links maliciosos.
+
+**6. Conteúdo impróprio**
+É proibido enviar conteúdo pornográfico, extremamente violento, ilegal ou inadequado para o ambiente do servidor.
+
+**7. Proteja seus dados**
+Nunca compartilhe senhas, tokens, códigos de autenticação, documentos ou dados bancários.
+
+**8. Não se passe por outra pessoa**
+Não tente se passar por membros, moderadores, administradores, empresas ou pelo próprio servidor.
+
+**9. Use os canais corretamente**
+Publique cada assunto no canal adequado e respeite a finalidade de cada espaço.
+
+**10. Não abuse de bugs**
+Informe falhas do bot ou do servidor à equipe. É proibido explorá-las para obter vantagens.
+
+**11. Respeite a equipe**
+Caso discorde de uma punição, converse com a administração de maneira respeitosa.
+
+**12. Proibido burlar punições**
+Não use contas alternativas para escapar de advertências, silenciamentos, expulsões ou banimentos.
+
+**13. Nomes e imagens adequados**
+Nomes, avatares, status e bios não podem conter conteúdo ofensivo, ilegal ou impróprio.
+
+**14. Comércio somente nos canais autorizados**
+Compras, vendas e negociações devem acontecer apenas nos canais oficiais da equipe.
+
+**15. Responsabilidade pelo conteúdo**
+Cada membro é responsável pelo que publica e deve respeitar os Termos do Discord e as leis aplicáveis.
+
+**16. Punições**
+O descumprimento pode resultar em advertência, remoção de mensagens, silêncio, expulsão ou banimento.
+
+**17. Mudanças nas regras**
+As regras podem ser atualizadas. É responsabilidade dos membros acompanhar este canal.
+
+Ao permanecer no servidor, você declara que leu e concorda em respeitar estas regras."""
+
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
@@ -271,7 +324,7 @@ async def send_mod_log(guild: discord.Guild, title: str, description: str, color
 @bot.tree.command(name="ajuda", description="Mostra os comandos disponíveis")
 async def ajuda(interaction: discord.Interaction) -> None:
     embed = discord.Embed(title="Comandos do bot", color=discord.Color.blurple())
-    embed.add_field(name="Informação", value="`/ping`, `/servidor`, `/usuario`, `/avatar`, `/testboasvindas`", inline=False)
+    embed.add_field(name="Informação", value="`/ping`, `/servidor`, `/usuario`, `/avatar`, `/testboasvindas`, `/enviarregras`", inline=False)
     embed.add_field(name="Moderação", value="`/limpar`, `/avisar`, `/avisos`, `/expulsar`, `/banir`, `/desbanir`, `/silenciar`, `/dessilenciar`, `/trancar`, `/destrancar`, `/slowmode`, `/sorteio`", inline=False)
     embed.set_footer(text="Comandos de moderação exigem a permissão apropriada.")
     await interaction.response.send_message(embed=embed, ephemeral=True)
@@ -310,6 +363,26 @@ async def testboasvindas(interaction: discord.Interaction) -> None:
         view.add_item(discord.ui.Button(label="📜 Ler as regras", style=discord.ButtonStyle.link, url=f"https://discord.com/channels/{interaction.guild.id}/{RULES_CHANNEL_ID}"))
     await channel.send(content=f"Prévia solicitada por {member.mention}", embed=embed, view=view, file=welcome_file, allowed_mentions=discord.AllowedMentions(users=[member]))
     await interaction.response.send_message(f"Prévia enviada em {channel.mention}.", ephemeral=True)
+
+
+@bot.tree.command(name="enviarregras", description="Publica as regras no canal de regras configurado")
+@app_commands.checks.has_permissions(manage_guild=True)
+async def enviarregras(interaction: discord.Interaction) -> None:
+    if not interaction.guild or not RULES_CHANNEL_ID or not RULES_CHANNEL_ID.isdigit():
+        await interaction.response.send_message("Configure RULES_CHANNEL_ID no Railway antes de usar este comando.", ephemeral=True)
+        return
+    channel = interaction.guild.get_channel(int(RULES_CHANNEL_ID))
+    if not isinstance(channel, discord.TextChannel):
+        await interaction.response.send_message("Não encontrei o canal de regras configurado.", ephemeral=True)
+        return
+    embed = discord.Embed(
+        title="📜 Regras do servidor",
+        description=RULES_TEXT,
+        color=discord.Color.from_rgb(88, 101, 242),
+    )
+    embed.set_footer(text=f"Publicado por {interaction.user.display_name} • Leia antes de participar")
+    await channel.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
+    await interaction.response.send_message(f"Regras publicadas em {channel.mention}.", ephemeral=True)
 
 
 @bot.tree.command(name="ping", description="Verifica a latência do bot")
