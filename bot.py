@@ -456,10 +456,72 @@ async def ajuda(interaction: discord.Interaction) -> None:
     embed = discord.Embed(title="Comandos do bot", color=discord.Color.blurple())
     embed.add_field(name="Informação e comunidade", value="`/ping`, `/servidor`, `/usuario`, `/avatar`, `/regras`, `/enquete`, `/testboasvindas`, `/enviarregras`, `/painelticket`", inline=False)
     embed.add_field(name="Diversão", value="`/bola8`, `/dado`, `/moeda`, `/escolher`, `/ship`, `/piada`", inline=False)
-    embed.add_field(name="Administração", value="`/anuncio`", inline=False)
+    embed.add_field(name="Administração", value="`/anuncio`, `/configurarcomandos`", inline=False)
     embed.add_field(name="Moderação", value="`/limpar`, `/avisar`, `/avisos`, `/expulsar`, `/banir`, `/desbanir`, `/silenciar`, `/dessilenciar`, `/trancar`, `/destrancar`, `/slowmode`, `/sorteio`", inline=False)
     embed.set_footer(text="Comandos de moderação exigem a permissão apropriada.")
     await interaction.response.send_message(embed=embed, ephemeral=True)
+
+
+def comandos_membros_embed(guild: discord.Guild) -> discord.Embed:
+    embed = discord.Embed(
+        title="📚 Comandos dos membros",
+        description="Use os comandos abaixo diretamente no Discord. Não é necessário executar `/ajuda`.",
+        color=discord.Color.blurple(),
+    )
+    embed.add_field(
+        name="Informações",
+        value=(
+            "`/ping` — verifica a latência do bot\n"
+            "`/servidor` — mostra informações do servidor\n"
+            "`/usuario` — mostra o perfil de um membro\n"
+            "`/avatar` — mostra o avatar de um membro\n"
+            "`/regras` — exibe as regras do servidor\n"
+            "`/enquete` — cria uma enquete"
+        ),
+        inline=False,
+    )
+    embed.add_field(
+        name="Diversão",
+        value=(
+            "`/bola8` — responde uma pergunta\n"
+            "`/dado` — rola um dado\n"
+            "`/moeda` — joga cara ou coroa\n"
+            "`/escolher` — escolhe uma opção aleatória\n"
+            "`/ship` — calcula compatibilidade\n"
+            "`/piada` — conta uma piada"
+        ),
+        inline=False,
+    )
+    embed.set_footer(text=f"Comandos disponíveis em {guild.name}")
+    return embed
+
+
+@bot.tree.command(name="configurarcomandos", description="Cria ou atualiza o canal com os comandos dos membros")
+@app_commands.describe(canal="Canal de texto onde a lista será publicada (opcional)")
+@app_commands.checks.has_permissions(manage_guild=True)
+async def configurarcomandos(interaction: discord.Interaction, canal: Optional[discord.TextChannel] = None) -> None:
+    if not interaction.guild:
+        await interaction.response.send_message("Este comando só funciona dentro de um servidor.", ephemeral=True)
+        return
+
+    guild = interaction.guild
+    destino = canal or discord.utils.get(guild.text_channels, name="📚・comandos")
+    criado = False
+    if destino is None:
+        destino = await guild.create_text_channel("📚・comandos", reason=f"Canal de comandos solicitado por {interaction.user}")
+        criado = True
+        await destino.set_permissions(guild.default_role, send_messages=False, view_channel=True)
+
+    mensagens_antigas = [mensagem async for mensagem in destino.history(limit=50) if mensagem.author.id == bot.user.id]
+    for mensagem_antiga in mensagens_antigas:
+        try:
+            await mensagem_antiga.delete()
+        except discord.NotFound:
+            pass
+
+    await destino.send(embed=comandos_membros_embed(guild), allowed_mentions=discord.AllowedMentions.none())
+    acao = "criado e publicado" if criado else "atualizado"
+    await interaction.response.send_message(f"Canal de comandos {acao}: {destino.mention}.", ephemeral=True)
 
 
 @bot.tree.command(name="regras", description="Exibe as regras do servidor")
