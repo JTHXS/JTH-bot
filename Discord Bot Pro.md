@@ -71,6 +71,8 @@ Para copiar IDs no Discord, ative **Configurações de usuário > Avançado > Mo
 
 `MEMBER_ROLE_ID` é o ID do cargo que poderá usar os comandos públicos de membro. Moderadores e administradores continuam liberados. Se a variável ficar vazia, os comandos públicos ficam disponíveis para todos os membros.
 
+O cargo `MEMBER_COMMAND_ROLE_ID` (`1547924150230847524`) também libera os comandos públicos. O bot aceita esse cargo junto com o cargo de verificação e com o `MEMBER_ROLE_ID`, sem substituir as permissões de moderadores e administradores.
+
 ### Verificação por cargo e canal
 
 Depois que o bot estiver online, um administrador ou membro com **Gerenciar servidor** deve usar:

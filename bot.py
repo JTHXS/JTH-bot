@@ -31,6 +31,7 @@ TICKET_SUPPORT_ROLE_ID = os.getenv("TICKET_SUPPORT_ROLE_ID")
 TICKET_IMAGE_URL = os.getenv("TICKET_IMAGE_URL")
 TICKET_IMAGE_FILE = os.getenv("TICKET_IMAGE_FILE", "assets/ticket.png")
 MEMBER_ROLE_ID = os.getenv("MEMBER_ROLE_ID")
+MEMBER_COMMAND_ROLE_ID = os.getenv("MEMBER_COMMAND_ROLE_ID", "1547924150230847524")
 UNVERIFIED_ROLE_ID = os.getenv("UNVERIFIED_ROLE_ID", "1578026104201937026")
 BLOCKED_WORDS = {word.strip().lower() for word in os.getenv("BLOCKED_WORDS", "").split(",") if word.strip()}
 SPAM_MESSAGE_LIMIT = max(3, int(os.getenv("SPAM_MESSAGE_LIMIT", "6")))
@@ -969,11 +970,16 @@ def is_configured_member() -> app_commands.Check:
         if interaction.user.guild_permissions.manage_messages or interaction.user.guild_permissions.administrator:
             return True
         config = await bot.db.get_verification_config(interaction.guild.id)
-        configured_role_id = config[2] if config else (int(MEMBER_ROLE_ID) if MEMBER_ROLE_ID and MEMBER_ROLE_ID.isdigit() else None)
-        if configured_role_id is None:
+        allowed_role_ids: set[int] = set()
+        if config:
+            allowed_role_ids.add(config[2])
+        if MEMBER_ROLE_ID and MEMBER_ROLE_ID.isdigit():
+            allowed_role_ids.add(int(MEMBER_ROLE_ID))
+        if MEMBER_COMMAND_ROLE_ID and MEMBER_COMMAND_ROLE_ID.isdigit():
+            allowed_role_ids.add(int(MEMBER_COMMAND_ROLE_ID))
+        if not allowed_role_ids:
             return True
-        role = interaction.guild.get_role(configured_role_id)
-        return role is not None and role in interaction.user.roles
+        return any(role in interaction.user.roles for role_id in allowed_role_ids if (role := interaction.guild.get_role(role_id)) is not None)
 
     return app_commands.check(predicate)
 
