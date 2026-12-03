@@ -455,6 +455,7 @@ async def send_mod_log(guild: discord.Guild, title: str, description: str, color
 async def ajuda(interaction: discord.Interaction) -> None:
     embed = discord.Embed(title="Comandos do bot", color=discord.Color.blurple())
     embed.add_field(name="Informação e comunidade", value="`/ping`, `/servidor`, `/usuario`, `/avatar`, `/regras`, `/enquete`, `/testboasvindas`, `/enviarregras`, `/painelticket`", inline=False)
+    embed.add_field(name="Diversão", value="`/bola8`, `/dado`, `/moeda`, `/escolher`, `/ship`, `/piada`", inline=False)
     embed.add_field(name="Administração", value="`/anuncio`", inline=False)
     embed.add_field(name="Moderação", value="`/limpar`, `/avisar`, `/avisos`, `/expulsar`, `/banir`, `/desbanir`, `/silenciar`, `/dessilenciar`, `/trancar`, `/destrancar`, `/slowmode`, `/sorteio`", inline=False)
     embed.set_footer(text="Comandos de moderação exigem a permissão apropriada.")
@@ -669,6 +670,82 @@ async def avatar(interaction: discord.Interaction, membro: Optional[discord.Memb
     embed = discord.Embed(title=f"Avatar de {membro.display_name}", color=discord.Color.blurple())
     embed.set_image(url=membro.display_avatar.url)
     await interaction.response.send_message(embed=embed)
+
+
+@bot.tree.command(name="bola8", description="Responde sua pergunta como uma bola mágica")
+@app_commands.describe(pergunta="Faça uma pergunta de sim ou não")
+async def bola8(interaction: discord.Interaction, pergunta: app_commands.Range[str, 1, 300]) -> None:
+    respostas = [
+        "Com certeza!",
+        "Sim, sem dúvidas.",
+        "As chances são boas.",
+        "Talvez... tente novamente depois.",
+        "Não conte com isso.",
+        "A resposta é não.",
+        "Não consigo prever isso agora.",
+        "Pergunte novamente mais tarde.",
+    ]
+    embed = discord.Embed(title="🎱 Bola mágica", color=discord.Color.purple())
+    embed.add_field(name="Pergunta", value=pergunta, inline=False)
+    embed.add_field(name="Resposta", value=f"**{random.choice(respostas)}**", inline=False)
+    embed.set_footer(text=f"Perguntado por {interaction.user.display_name}")
+    await interaction.response.send_message(embed=embed)
+
+
+@bot.tree.command(name="dado", description="Rola um dado com a quantidade de lados escolhida")
+@app_commands.describe(lados="Quantidade de lados do dado, entre 2 e 100")
+async def dado(interaction: discord.Interaction, lados: app_commands.Range[int, 2, 100] = 6) -> None:
+    resultado = random.randint(1, lados)
+    await interaction.response.send_message(f"🎲 {interaction.user.mention} rolou um d{lados} e tirou **{resultado}**!")
+
+
+@bot.tree.command(name="moeda", description="Joga uma moeda para decidir entre cara e coroa")
+async def moeda(interaction: discord.Interaction) -> None:
+    resultado = random.choice(("Cara", "Coroa"))
+    await interaction.response.send_message(f"🪙 A moeda caiu em **{resultado}**!")
+
+
+@bot.tree.command(name="escolher", description="Escolhe aleatoriamente uma opção da sua lista")
+@app_commands.describe(opcoes="Opções separadas por vírgula, por exemplo: pizza, hambúrguer, sushi")
+async def escolher(interaction: discord.Interaction, opcoes: app_commands.Range[str, 3, 1000]) -> None:
+    lista = [opcao.strip() for opcao in opcoes.split(",") if opcao.strip()]
+    if len(lista) < 2:
+        await interaction.response.send_message("Informe pelo menos duas opções separadas por vírgula.", ephemeral=True)
+        return
+    escolhida = random.choice(lista)
+    await interaction.response.send_message(f"🤔 Entre as opções informadas, eu escolho: **{escolhida}**")
+
+
+@bot.tree.command(name="ship", description="Calcula uma compatibilidade divertida entre duas pessoas")
+@app_commands.describe(pessoa1="Primeira pessoa", pessoa2="Segunda pessoa")
+async def ship(interaction: discord.Interaction, pessoa1: discord.Member, pessoa2: discord.Member) -> None:
+    # O resultado é estável para o mesmo par dentro do servidor, evitando mudar ao repetir o comando.
+    seed = f"{interaction.guild_id}:{min(pessoa1.id, pessoa2.id)}:{max(pessoa1.id, pessoa2.id)}"
+    porcentagem = random.Random(seed).randint(0, 100)
+    if porcentagem >= 80:
+        mensagem = "Combinação perfeita! 💖"
+    elif porcentagem >= 50:
+        mensagem = "Tem potencial! ✨"
+    elif porcentagem >= 25:
+        mensagem = "Talvez com um pouco de esforço... 🙂"
+    else:
+        mensagem = "Melhor ficarem só na amizade! 😅"
+    await interaction.response.send_message(
+        f"💘 Compatibilidade entre {pessoa1.mention} e {pessoa2.mention}: **{porcentagem}%**\n{mensagem}"
+    )
+
+
+@bot.tree.command(name="piada", description="Conta uma piada aleatória")
+async def piada(interaction: discord.Interaction) -> None:
+    piadas = [
+        "Por que o computador foi ao médico? Porque estava com um vírus.",
+        "O que o zero disse para o oito? Belo cinto!",
+        "Qual é o café mais perigoso? O ex-presso.",
+        "Por que o livro de matemática ficou triste? Porque tinha muitos problemas.",
+        "O que o tomate foi fazer no banco? Tirar extrato.",
+        "Qual é o animal que não vale nada? O javali.",
+    ]
+    await interaction.response.send_message(f"😂 {random.choice(piadas)}")
 
 
 @bot.tree.command(name="sorteio", description="Escolhe aleatoriamente um membro do servidor")
