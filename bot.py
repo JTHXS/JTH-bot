@@ -1,0 +1,292 @@
+from __future__ import annotations
+
+import logging
+import os
+import random
+from datetime import datetime, timezone
+from typing import Optional
+
+import aiosqlite
+import discord
+from discord import app_commands
+from discord.ext import commands
+from dotenv import load_dotenv
+
+load_dotenv()
+TOKEN = os.getenv("DISCORD_TOKEN")
+GUILD_ID = os.getenv("DISCORD_GUILD_ID")
+MOD_LOG_CHANNEL_ID = os.getenv("MOD_LOG_CHANNEL_ID")
+DB_PATH = "data/bot.db"
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
+)
+log = logging.getLogger("discord-bot")
+
+intents = discord.Intents.default()
+intents.members = True
+
+
+def utc_now() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+
+
+class Database:
+    def __init__(self, path: str):
+        self.path = path
+
+    async def setup(self) -> None:
+        os.makedirs(os.path.dirname(self.path), exist_ok=True)
+        async with aiosqlite.connect(self.path) as db:
+            await db.execute("""
+                CREATE TABLE IF NOT EXISTS warnings (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    guild_id INTEGER NOT NULL,
+                    user_id INTEGER NOT NULL,
+                    moderator_id INTEGER NOT NULL,
+                    reason TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                )
+            """)
+            await db.execute("""
+                CREATE TABLE IF NOT EXISTS giveaways (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    guild_id INTEGER NOT NULL,
+                    winner_id INTEGER NOT NULL,
+                    moderator_id INTEGER NOT NULL,
+                    created_at TEXT NOT NULL
+                )
+            """)
+            await db.commit()
+
+    async def add_warning(self, guild_id: int, user_id: int, moderator_id: int, reason: str) -> int:
+        async with aiosqlite.connect(self.path) as db:
+            cursor = await db.execute(
+                "INSERT INTO warnings (guild_id, user_id, moderator_id, reason, created_at) VALUES (?, ?, ?, ?, ?)",
+                (guild_id, user_id, moderator_id, reason, utc_now()),
+            )
+            await db.commit()
+            return cursor.lastrowid or 0
+
+    async def get_warnings(self, guild_id: int, user_id: int) -> list[tuple]:
+        async with aiosqlite.connect(self.path) as db:
+            cursor = await db.execute(
+                "SELECT id, moderator_id, reason, created_at FROM warnings WHERE guild_id = ? AND user_id = ? ORDER BY id DESC",
+                (guild_id, user_id),
+            )
+            return await cursor.fetchall()
+
+    async def add_giveaway(self, guild_id: int, winner_id: int, moderator_id: int) -> int:
+        async with aiosqlite.connect(self.path) as db:
+            cursor = await db.execute(
+                "INSERT INTO giveaways (guild_id, winner_id, moderator_id, created_at) VALUES (?, ?, ?, ?)",
+                (guild_id, winner_id, moderator_id, utc_now()),
+            )
+            await db.commit()
+            return cursor.lastrowid or 0
+
+class ProBot(commands.Bot):
+    def __init__(self) -> None:
+        super().__init__(command_prefix="!", intents=intents, help_command=None)
+        self.db = Database(DB_PATH)
+
+    async def setup_hook(self) -> None:
+        await self.db.setup()
+        if GUILD_ID and GUILD_ID.isdigit():
+            guild = discord.Object(id=int(GUILD_ID))
+            self.tree.copy_global_to(guild=guild)
+            synced = await self.tree.sync(guild=guild)
+            log.info("%d comandos sincronizados no servidor de testes %s", len(synced), GUILD_ID)
+        else:
+            synced = await self.tree.sync()
+            log.info("%d comandos globais sincronizados", len(synced))
+
+    async def on_ready(self) -> None:
+        activity = discord.Game(name=os.getenv("BOT_STATUS", "Use /ajuda"))
+        await self.change_presence(status=discord.Status.online, activity=activity)
+        log.info("Online como %s (ID %s)", self.user, self.user.id if self.user else "?")
+
+bot = ProBot()
+
+
+def is_moderator() -> app_commands.Check:
+    return app_commands.checks.has_permissions(manage_messages=True)
+
+
+async def send_mod_log(guild: discord.Guild, title: str, description: str, color: discord.Color = discord.Color.orange()) -> None:
+    if not MOD_LOG_CHANNEL_ID or not MOD_LOG_CHANNEL_ID.isdigit():
+        return
+    channel = guild.get_channel(int(MOD_LOG_CHANNEL_ID))
+    if isinstance(channel, discord.TextChannel):
+        embed = discord.Embed(title=title, description=description, color=color, timestamp=datetime.now(timezone.utc))
+        try:
+            await channel.send(embed=embed)
+        except discord.Forbidden:
+            log.warning("Sem permissão para enviar logs no canal %s", channel.id)
+
+
+@bot.tree.command(name="ajuda", description="Mostra os comandos disponíveis")
+async def ajuda(interaction: discord.Interaction) -> None:
+    embed = discord.Embed(title="Comandos do bot", color=discord.Color.blurple())
+    embed.add_field(name="Informação", value="`/ping`, `/servidor`, `/usuario`, `/avatar`", inline=False)
+    embed.add_field(name="Moderação", value="`/limpar`, `/avisar`, `/avisos`, `/expulsar`, `/banir`, `/sorteio`", inline=False)
+    embed.set_footer(text="Comandos de moderação exigem a permissão apropriada.")
+    await interaction.response.send_message(embed=embed, ephemeral=True)
+
+
+@bot.tree.command(name="ping", description="Verifica a latência do bot")
+async def ping(interaction: discord.Interaction) -> None:
+    await interaction.response.send_message(f"Pong! Latência: **{round(bot.latency * 1000)} ms**", ephemeral=True)
+
+
+@bot.tree.command(name="servidor", description="Exibe informações do servidor")
+async def servidor(interaction: discord.Interaction) -> None:
+    if not interaction.guild:
+        await interaction.response.send_message("Este comando só funciona dentro de um servidor.", ephemeral=True)
+        return
+    guild = interaction.guild
+    embed = discord.Embed(title=guild.name, color=discord.Color.blurple())
+    if guild.icon:
+        embed.set_thumbnail(url=guild.icon.url)
+    embed.add_field(name="Dono", value=f"<@{guild.owner_id}>")
+    embed.add_field(name="Membros", value=str(guild.member_count))
+    embed.add_field(name="Canais", value=str(len(guild.channels)))
+    embed.add_field(name="Criado em", value=discord.utils.format_dt(guild.created_at, style="D"), inline=False)
+    await interaction.response.send_message(embed=embed)
+
+
+@bot.tree.command(name="usuario", description="Exibe informações de um usuário")
+@app_commands.describe(membro="Usuário que você quer consultar")
+async def usuario(interaction: discord.Interaction, membro: Optional[discord.Member] = None) -> None:
+    membro = membro or interaction.user
+    embed = discord.Embed(title=f"Perfil de {membro.display_name}", color=membro.color)
+    embed.set_thumbnail(url=membro.display_avatar.url)
+    embed.add_field(name="Usuário", value=str(membro), inline=False)
+    embed.add_field(name="ID", value=str(membro.id))
+    embed.add_field(name="Entrou no servidor", value=discord.utils.format_dt(membro.joined_at, style="D") if membro.joined_at else "Desconhecido")
+    await interaction.response.send_message(embed=embed)
+
+
+@bot.tree.command(name="avatar", description="Mostra o avatar de um usuário")
+@app_commands.describe(membro="Usuário que você quer consultar")
+async def avatar(interaction: discord.Interaction, membro: Optional[discord.Member] = None) -> None:
+    membro = membro or interaction.user
+    embed = discord.Embed(title=f"Avatar de {membro.display_name}", color=discord.Color.blurple())
+    embed.set_image(url=membro.display_avatar.url)
+    await interaction.response.send_message(embed=embed)
+
+
+@bot.tree.command(name="sorteio", description="Escolhe aleatoriamente um membro do servidor")
+@is_moderator()
+async def sorteio(interaction: discord.Interaction) -> None:
+    if not interaction.guild:
+        await interaction.response.send_message("Este comando só funciona dentro de um servidor.", ephemeral=True)
+        return
+
+    participantes = [membro for membro in interaction.guild.members if not membro.bot]
+    if not participantes:
+        await interaction.response.send_message("Não encontrei membros elegíveis para o sorteio.", ephemeral=True)
+        return
+
+    vencedor = random.choice(participantes)
+    sorteio_id = await bot.db.add_giveaway(interaction.guild.id, vencedor.id, interaction.user.id)
+    embed = discord.Embed(title="Sorteio realizado", color=discord.Color.gold())
+    embed.description = f"O membro escolhido foi: **{vencedor.mention}**"
+    embed.add_field(name="Participantes", value=str(len(participantes)))
+    embed.set_footer(text=f"Sorteio #{sorteio_id} • Realizado por {interaction.user.display_name}")
+    await interaction.response.send_message(embed=embed)
+    await send_mod_log(
+        interaction.guild,
+        "Sorteio realizado",
+        f"Moderador: {interaction.user.mention}\nVencedor: {vencedor.mention}\nParticipantes: {len(participantes)}\nRegistro: #{sorteio_id}",
+        discord.Color.gold(),
+    )
+
+
+@bot.tree.command(name="limpar", description="Apaga mensagens recentes do canal")
+@app_commands.describe(quantidade="Quantidade de mensagens, entre 1 e 100")
+@is_moderator()
+async def limpar(interaction: discord.Interaction, quantidade: app_commands.Range[int, 1, 100]) -> None:
+    if not isinstance(interaction.channel, discord.TextChannel):
+        await interaction.response.send_message("Este comando só funciona em canais de texto.", ephemeral=True)
+        return
+    await interaction.response.defer(ephemeral=True)
+    deleted = await interaction.channel.purge(limit=quantidade)
+    await interaction.followup.send(f"Apaguei **{len(deleted)}** mensagens.", ephemeral=True)
+    await send_mod_log(interaction.guild, "Mensagens apagadas", f"Moderador: {interaction.user.mention}\nCanal: {interaction.channel.mention}\nQuantidade: {len(deleted)}", discord.Color.blue())
+
+
+@bot.tree.command(name="avisar", description="Registra uma advertência para um membro")
+@app_commands.describe(membro="Membro que receberá a advertência", motivo="Motivo da advertência")
+@is_moderator()
+async def avisar(interaction: discord.Interaction, membro: discord.Member, motivo: app_commands.Range[str, 1, 500]) -> None:
+    if membro.id == interaction.user.id:
+        await interaction.response.send_message("Você não pode advertir a si mesmo.", ephemeral=True)
+        return
+    warning_id = await bot.db.add_warning(interaction.guild_id, membro.id, interaction.user.id, motivo)
+    embed = discord.Embed(title="Advertência registrada", color=discord.Color.orange())
+    embed.add_field(name="Membro", value=membro.mention)
+    embed.add_field(name="Motivo", value=motivo, inline=False)
+    embed.set_footer(text=f"Advertência #{warning_id}")
+    await interaction.response.send_message(embed=embed)
+    await send_mod_log(interaction.guild, "Nova advertência", f"Membro: {membro.mention}\nModerador: {interaction.user.mention}\nMotivo: {motivo}")
+
+
+@bot.tree.command(name="avisos", description="Consulta as advertências de um membro")
+@app_commands.describe(membro="Membro que você quer consultar")
+@is_moderator()
+async def avisos(interaction: discord.Interaction, membro: discord.Member) -> None:
+    rows = await bot.db.get_warnings(interaction.guild_id, membro.id)
+    if not rows:
+        await interaction.response.send_message(f"{membro.mention} não possui advertências.", ephemeral=True)
+        return
+    lines = [f"**#{row[0]}** — <@{row[1]}> — {row[2]} _({row[3]})_" for row in rows[:15]]
+    await interaction.response.send_message(f"Advertências de {membro.mention} ({len(rows)}):\n" + "\n".join(lines), ephemeral=True)
+
+
+@bot.tree.command(name="expulsar", description="Expulsa um membro do servidor")
+@app_commands.describe(membro="Membro a expulsar", motivo="Motivo da expulsão")
+@app_commands.checks.has_permissions(kick_members=True)
+async def expulsar(interaction: discord.Interaction, membro: discord.Member, motivo: str = "Não informado") -> None:
+    if membro.top_role >= interaction.user.top_role and interaction.user != interaction.guild.owner:
+        await interaction.response.send_message("Seu cargo precisa estar acima do cargo do membro.", ephemeral=True)
+        return
+    await membro.kick(reason=f"{interaction.user}: {motivo}")
+    await interaction.response.send_message(f"{membro} foi expulso. Motivo: {motivo}")
+    await send_mod_log(interaction.guild, "Membro expulso", f"Membro: {membro}\nModerador: {interaction.user.mention}\nMotivo: {motivo}", discord.Color.red())
+
+
+@bot.tree.command(name="banir", description="Bane um membro do servidor")
+@app_commands.describe(membro="Membro a banir", motivo="Motivo do banimento")
+@app_commands.checks.has_permissions(ban_members=True)
+async def banir(interaction: discord.Interaction, membro: discord.Member, motivo: str = "Não informado") -> None:
+    if membro.top_role >= interaction.user.top_role and interaction.user != interaction.guild.owner:
+        await interaction.response.send_message("Seu cargo precisa estar acima do cargo do membro.", ephemeral=True)
+        return
+    await membro.ban(reason=f"{interaction.user}: {motivo}", delete_message_seconds=0)
+    await interaction.response.send_message(f"{membro} foi banido. Motivo: {motivo}")
+    await send_mod_log(interaction.guild, "Membro banido", f"Membro: {membro}\nModerador: {interaction.user.mention}\nMotivo: {motivo}", discord.Color.dark_red())
+
+
+@bot.tree.error
+async def on_app_command_error(interaction: discord.Interaction, error: app_commands.AppCommandError) -> None:
+    if isinstance(error, app_commands.MissingPermissions):
+        message = "Você não tem a permissão necessária para usar este comando."
+    elif isinstance(error, app_commands.BotMissingPermissions):
+        message = "Eu não tenho as permissões necessárias para executar esta ação."
+    elif isinstance(error, app_commands.CommandOnCooldown):
+        message = f"Aguarde {error.retry_after:.1f}s antes de tentar novamente."
+    else:
+        log.exception("Erro em comando slash", exc_info=error)
+        message = "Ocorreu um erro inesperado. Verifique os logs do bot."
+    if interaction.response.is_done():
+        await interaction.followup.send(message, ephemeral=True)
+    else:
+        await interaction.response.send_message(message, ephemeral=True)
+
+
+if __name__ == "__main__":
+    if not TOKEN or TOKEN == "cole_o_token_aqui":
+        raise SystemExit("Defina DISCORD_TOKEN no arquivo .env antes de iniciar o bot.")
+    bot.run(TOKEN)
