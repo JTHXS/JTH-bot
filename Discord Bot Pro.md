@@ -81,6 +81,8 @@ Depois que o bot estiver online, um administrador ou membro com **Gerenciar serv
 
 O bot publicará um painel com o botão **Verificar-se**, salvará a configuração no SQLite e bloqueará a visualização dos demais canais para `@everyone`, liberando-os para o cargo escolhido após o clique. O canal de verificação continua visível para quem ainda não tem o cargo. O cargo do bot precisa estar acima do cargo escolhido e o bot precisa de **Gerenciar cargos** e **Gerenciar canais**.
 
+O cargo `UNVERIFIED_ROLE_ID` (`1578026104201937026`) é aplicado a novos membros e removido automaticamente quando eles concluem a verificação. O cargo do bot precisa ficar acima tanto do cargo de verificação quanto desse cargo.
+
 Se `TICKET_CATEGORY_ID` estiver configurado, a categoria de tickets e seus canais serão preservados para não expor tickets privados. Ao usar a verificação, a configuração salva no Discord passa a definir o cargo dos comandos públicos; `MEMBER_ROLE_ID` continua como alternativa caso a verificação ainda não tenha sido configurada.
 
 ### Sistema AFK para chamadas de voz
@@ -95,7 +97,7 @@ O bot move membros inativos das chamadas de voz para o canal AFK e não move adm
 
 ### Novos comandos
 
-Membros autorizados podem usar `/sugestao texto:...`; a sugestão é publicada no canal atual com botões de apoio e rejeição, e os votos continuam disponíveis depois de reiniciar o bot.
+Membros autorizados podem usar `/sugestao texto:...` somente no canal definido por `SUGGESTIONS_CHANNEL_ID` (atualmente `1547924152164417651`). A sugestão é publicada com botões de apoio e rejeição, e os votos continuam disponíveis depois de reiniciar o bot.
 
 Administradores podem usar `/configurarautorole cargo:@Novato` para entregar um cargo a novos membros. Esse cargo é independente do cargo entregue pelo painel de verificação.
 

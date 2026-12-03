@@ -23,6 +23,7 @@ GUILD_ID = os.getenv("DISCORD_GUILD_ID")
 MOD_LOG_CHANNEL_ID = os.getenv("MOD_LOG_CHANNEL_ID")
 WELCOME_CHANNEL_ID = os.getenv("WELCOME_CHANNEL_ID")
 RULES_CHANNEL_ID = os.getenv("RULES_CHANNEL_ID")
+SUGGESTIONS_CHANNEL_ID = os.getenv("SUGGESTIONS_CHANNEL_ID", "1547924152164417651")
 WELCOME_IMAGE_URL = os.getenv("WELCOME_IMAGE_URL")
 WELCOME_IMAGE_FILE = os.getenv("WELCOME_IMAGE_FILE", "assets/welcome.gif")
 TICKET_CATEGORY_ID = os.getenv("TICKET_CATEGORY_ID")
@@ -30,6 +31,7 @@ TICKET_SUPPORT_ROLE_ID = os.getenv("TICKET_SUPPORT_ROLE_ID")
 TICKET_IMAGE_URL = os.getenv("TICKET_IMAGE_URL")
 TICKET_IMAGE_FILE = os.getenv("TICKET_IMAGE_FILE", "assets/ticket.png")
 MEMBER_ROLE_ID = os.getenv("MEMBER_ROLE_ID")
+UNVERIFIED_ROLE_ID = os.getenv("UNVERIFIED_ROLE_ID", "1578026104201937026")
 BLOCKED_WORDS = {word.strip().lower() for word in os.getenv("BLOCKED_WORDS", "").split(",") if word.strip()}
 SPAM_MESSAGE_LIMIT = max(3, int(os.getenv("SPAM_MESSAGE_LIMIT", "6")))
 SPAM_WINDOW_SECONDS = max(3, int(os.getenv("SPAM_WINDOW_SECONDS", "8")))
@@ -526,6 +528,13 @@ class ProBot(commands.Bot):
         log.info("Online como %s (ID %s)", self.user, self.user.id if self.user else "?")
 
     async def on_member_join(self, member: discord.Member) -> None:
+        if UNVERIFIED_ROLE_ID.isdigit() and member.guild.me:
+            unverified_role = member.guild.get_role(int(UNVERIFIED_ROLE_ID))
+            if unverified_role and unverified_role < member.guild.me.top_role:
+                try:
+                    await member.add_roles(unverified_role, reason="Cargo de não verificado na entrada")
+                except discord.Forbidden:
+                    log.warning("Não foi possível aplicar o cargo de não verificado %s", unverified_role.id)
         auto_role = await self.db.get_auto_role_config(member.guild.id)
         if auto_role:
             role = member.guild.get_role(auto_role[1])
@@ -809,8 +818,12 @@ class VerificationView(discord.ui.View):
             return
         try:
             await interaction.user.add_roles(role, reason="Verificação pelo painel do servidor")
+            if UNVERIFIED_ROLE_ID.isdigit():
+                unverified_role = interaction.guild.get_role(int(UNVERIFIED_ROLE_ID))
+                if unverified_role and unverified_role != role:
+                    await interaction.user.remove_roles(unverified_role, reason="Cargo removido após verificação")
         except discord.Forbidden:
-            await interaction.response.send_message("Não consegui entregar o cargo. Verifique a hierarquia e a permissão Gerenciar Cargos do bot.", ephemeral=True)
+            await interaction.response.send_message("Não consegui alterar os cargos. Verifique a hierarquia e a permissão Gerenciar Cargos do bot, deixando o bot acima dos dois cargos.", ephemeral=True)
             return
         await interaction.response.send_message(f"✅ Verificação concluída! Você recebeu {role.mention} e os canais liberados devem aparecer agora.", ephemeral=True)
         await send_mod_log(interaction.guild, "Membro verificado", f"Membro: {interaction.user.mention}\nCargo: {role.mention}", discord.Color.green())
@@ -991,9 +1004,19 @@ async def sugestao(interaction: discord.Interaction, texto: app_commands.Range[s
     if not interaction.guild or not isinstance(interaction.channel, discord.TextChannel) or not isinstance(interaction.user, discord.Member):
         await interaction.response.send_message("Use este comando em um canal de texto do servidor.", ephemeral=True)
         return
-    suggestion_id = await bot.db.create_suggestion(interaction.guild.id, interaction.channel.id, interaction.user.id, texto)
+    if not SUGGESTIONS_CHANNEL_ID.isdigit():
+        await interaction.response.send_message("O canal de sugestões ainda não foi configurado corretamente.", ephemeral=True)
+        return
+    suggestions_channel = interaction.guild.get_channel(int(SUGGESTIONS_CHANNEL_ID))
+    if not isinstance(suggestions_channel, discord.TextChannel):
+        await interaction.response.send_message("Não encontrei o canal de sugestões configurado.", ephemeral=True)
+        return
+    if interaction.channel.id != suggestions_channel.id:
+        await interaction.response.send_message(f"Use o canal de sugestões {suggestions_channel.mention} para enviar uma ideia.", ephemeral=True)
+        return
+    suggestion_id = await bot.db.create_suggestion(interaction.guild.id, suggestions_channel.id, interaction.user.id, texto)
     embed = suggestion_embed(suggestion_id, interaction.user, texto)
-    message = await interaction.channel.send(embed=embed, view=SuggestionView(suggestion_id))
+    message = await suggestions_channel.send(embed=embed, view=SuggestionView(suggestion_id))
     await bot.db.set_suggestion_message(suggestion_id, message.id)
     await interaction.response.send_message(f"Sugestão publicada: {message.jump_url}", ephemeral=True)
 
