@@ -297,11 +297,48 @@ class ProBot(commands.Bot):
             self.message_cache.pop(next(iter(self.message_cache)))
         bypass = message.author.guild_permissions.manage_messages or message.author.guild_permissions.administrator
         lowered = message.content.lower()
+        palavras_detectadas = sorted({word for word in BLOCKED_WORDS if word in lowered})
+        if not bypass and palavras_detectadas:
+            texto_copiavel = message.content.replace("```", "` ` `")[:3000]
+            palavras_formatadas = ", ".join(f"`{word}`" for word in palavras_detectadas)[:1000]
+            aviso = discord.Embed(
+                title="⚠️ Palavras inapropriadas detectadas",
+                description=(
+                    f"{message.author.mention}, sua mensagem contém palavras que não são permitidas neste servidor. "
+                    "Ela foi removida do canal para que os outros membros não a vejam. Copie o texto abaixo, "
+                    "substitua as palavras indicadas e envie uma nova versão."
+                ),
+                color=discord.Color.orange(),
+            )
+            aviso.add_field(name="Palavras detectadas", value=palavras_formatadas or "Não identificado", inline=False)
+            aviso.add_field(name="Copie sua mensagem e corrija", value=f"```\n{texto_copiavel}\n```", inline=False)
+            aviso.set_footer(text="Consulte as regras do servidor se tiver dúvidas.")
+            try:
+                await message.delete()
+                try:
+                    await message.author.send(embed=aviso, allowed_mentions=discord.AllowedMentions.none())
+                    aviso_publico = f"⚠️ {message.author.mention}, sua mensagem foi removida por conter palavras proibidas. Verifique suas mensagens diretas para saber o que corrigir."
+                except discord.Forbidden:
+                    aviso_publico = f"⚠️ {message.author.mention}, sua mensagem foi removida por conter palavras proibidas. Ative as mensagens diretas para receber o texto e os detalhes da correção."
+                await message.channel.send(
+                    aviso_publico,
+                    allowed_mentions=discord.AllowedMentions(users=[message.author]),
+                    delete_after=12,
+                )
+                await send_mod_log(
+                    message.guild,
+                    "Palavra proibida detectada",
+                    f"Autor: {message.author.mention}\nCanal: {message.channel.mention}\n"
+                    f"Palavras detectadas: {', '.join(palavras_detectadas)}\n"
+                    f"Conteúdo: `{message.content[:700]}`",
+                    discord.Color.orange(),
+                )
+            except (discord.Forbidden, discord.NotFound):
+                log.warning("Não foi possível remover ou avisar sobre palavra proibida em %s", message.channel.id)
+            return
         reason = None
         if not bypass and re.search(r"(?:https?://|www\.|discord\.gg/|discord\.com/invite/)", lowered):
             reason = "link bloqueado"
-        elif not bypass and BLOCKED_WORDS and any(word in lowered for word in BLOCKED_WORDS):
-            reason = "palavra bloqueada"
         if reason:
             try:
                 self.filtered_message_ids.add(message.id)
