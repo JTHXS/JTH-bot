@@ -23,6 +23,10 @@ WELCOME_CHANNEL_ID = os.getenv("WELCOME_CHANNEL_ID")
 RULES_CHANNEL_ID = os.getenv("RULES_CHANNEL_ID")
 WELCOME_IMAGE_URL = os.getenv("WELCOME_IMAGE_URL")
 WELCOME_IMAGE_FILE = os.getenv("WELCOME_IMAGE_FILE", "assets/welcome.gif")
+TICKET_CATEGORY_ID = os.getenv("TICKET_CATEGORY_ID")
+TICKET_SUPPORT_ROLE_ID = os.getenv("TICKET_SUPPORT_ROLE_ID")
+TICKET_IMAGE_URL = os.getenv("TICKET_IMAGE_URL")
+TICKET_IMAGE_FILE = os.getenv("TICKET_IMAGE_FILE", "assets/ticket.png")
 BLOCKED_WORDS = {word.strip().lower() for word in os.getenv("BLOCKED_WORDS", "").split(",") if word.strip()}
 SPAM_MESSAGE_LIMIT = max(3, int(os.getenv("SPAM_MESSAGE_LIMIT", "6")))
 SPAM_WINDOW_SECONDS = max(3, int(os.getenv("SPAM_WINDOW_SECONDS", "8")))
@@ -125,6 +129,17 @@ class Database:
                     created_at TEXT NOT NULL
                 )
             """)
+            await db.execute("""
+                CREATE TABLE IF NOT EXISTS tickets (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    guild_id INTEGER NOT NULL,
+                    user_id INTEGER NOT NULL,
+                    channel_id INTEGER NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'open',
+                    created_at TEXT NOT NULL,
+                    closed_at TEXT
+                )
+            """)
             await db.commit()
 
     async def add_warning(self, guild_id: int, user_id: int, moderator_id: int, reason: str) -> int:
@@ -153,6 +168,40 @@ class Database:
             await db.commit()
             return cursor.lastrowid or 0
 
+    async def get_open_ticket(self, guild_id: int, user_id: int) -> Optional[tuple]:
+        async with aiosqlite.connect(self.path) as db:
+            cursor = await db.execute(
+                "SELECT id, channel_id FROM tickets WHERE guild_id = ? AND user_id = ? AND status = 'open' ORDER BY id DESC LIMIT 1",
+                (guild_id, user_id),
+            )
+            return await cursor.fetchone()
+
+    async def create_ticket(self, guild_id: int, user_id: int, channel_id: int) -> int:
+        async with aiosqlite.connect(self.path) as db:
+            cursor = await db.execute(
+                "INSERT INTO tickets (guild_id, user_id, channel_id, created_at) VALUES (?, ?, ?, ?)",
+                (guild_id, user_id, channel_id, utc_now()),
+            )
+            await db.commit()
+            return cursor.lastrowid or 0
+
+    async def close_ticket(self, channel_id: int) -> bool:
+        async with aiosqlite.connect(self.path) as db:
+            cursor = await db.execute(
+                "UPDATE tickets SET status = 'closed', closed_at = ? WHERE channel_id = ? AND status = 'open'",
+                (utc_now(), channel_id),
+            )
+            await db.commit()
+            return cursor.rowcount == 1
+
+    async def get_ticket_by_channel(self, channel_id: int) -> Optional[tuple]:
+        async with aiosqlite.connect(self.path) as db:
+            cursor = await db.execute(
+                "SELECT id, user_id, status FROM tickets WHERE channel_id = ? ORDER BY id DESC LIMIT 1",
+                (channel_id,),
+            )
+            return await cursor.fetchone()
+
 class ProBot(commands.Bot):
     def __init__(self) -> None:
         super().__init__(command_prefix="!", intents=intents, help_command=None)
@@ -165,6 +214,8 @@ class ProBot(commands.Bot):
 
     async def setup_hook(self) -> None:
         await self.db.setup()
+        self.add_view(TicketPanelView())
+        self.add_view(TicketCloseView())
         global_synced = await self.tree.sync()
         log.info("%d comandos globais sincronizados", len(global_synced))
         if GUILD_ID and GUILD_ID.isdigit():
@@ -305,6 +356,85 @@ class ProBot(commands.Bot):
 bot = ProBot()
 
 
+class TicketPanelView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.button(label="Abrir ticket", emoji="🎫", style=discord.ButtonStyle.primary, custom_id="tickets:open")
+    async def open_ticket(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        if not interaction.guild or not isinstance(interaction.user, discord.Member):
+            await interaction.response.send_message("Este botão só funciona dentro de um servidor.", ephemeral=True)
+            return
+        existing = await bot.db.get_open_ticket(interaction.guild.id, interaction.user.id)
+        if existing:
+            channel = interaction.guild.get_channel(existing[1])
+            if channel:
+                await interaction.response.send_message(f"Você já tem um ticket aberto: {channel.mention}", ephemeral=True)
+                return
+        category = None
+        if TICKET_CATEGORY_ID and TICKET_CATEGORY_ID.isdigit():
+            candidate = interaction.guild.get_channel(int(TICKET_CATEGORY_ID))
+            if isinstance(candidate, discord.CategoryChannel):
+                category = candidate
+        overwrites = {
+            interaction.guild.default_role: discord.PermissionOverwrite(view_channel=False),
+            interaction.user: discord.PermissionOverwrite(view_channel=True, send_messages=True, read_message_history=True),
+        }
+        if interaction.guild.me:
+            overwrites[interaction.guild.me] = discord.PermissionOverwrite(view_channel=True, send_messages=True, manage_channels=True, read_message_history=True)
+        if TICKET_SUPPORT_ROLE_ID and TICKET_SUPPORT_ROLE_ID.isdigit():
+            role = interaction.guild.get_role(int(TICKET_SUPPORT_ROLE_ID))
+            if role:
+                overwrites[role] = discord.PermissionOverwrite(view_channel=True, send_messages=True, read_message_history=True)
+        channel = await interaction.guild.create_text_channel(
+            name=f"ticket-{interaction.user.name}"[:90],
+            category=category,
+            overwrites=overwrites,
+            reason=f"Ticket aberto por {interaction.user}",
+        )
+        ticket_id = await bot.db.create_ticket(interaction.guild.id, interaction.user.id, channel.id)
+        await interaction.response.send_message(f"Ticket criado: {channel.mention}", ephemeral=True)
+        embed = discord.Embed(
+            title=f"🎫 Ticket #{ticket_id}",
+            description=(
+                f"Olá, {interaction.user.mention}! Explique seu pedido com detalhes.\n\n"
+                "A equipe responderá assim que possível. Use o botão abaixo para fechar este ticket."
+            ),
+            color=discord.Color.blurple(),
+        )
+        embed.set_footer(text="Não envie senhas, tokens ou dados pessoais neste canal.")
+        await channel.send(content=interaction.user.mention, embed=embed, view=TicketCloseView(), allowed_mentions=discord.AllowedMentions(users=[interaction.user]))
+        await send_mod_log(interaction.guild, "Ticket aberto", f"Ticket: {channel.mention}\nMembro: {interaction.user.mention}\nRegistro: #{ticket_id}", discord.Color.blurple())
+
+
+class TicketCloseView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.button(label="Fechar ticket", emoji="🔒", style=discord.ButtonStyle.danger, custom_id="tickets:close")
+    async def close_ticket(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        if not interaction.guild or not isinstance(interaction.channel, discord.TextChannel):
+            await interaction.response.send_message("Este botão só funciona em um ticket.", ephemeral=True)
+            return
+        record = await bot.db.get_ticket_by_channel(interaction.channel.id)
+        if not record or record[2] != "open":
+            await interaction.response.send_message("Este ticket já está fechado ou não foi registrado.", ephemeral=True)
+            return
+        is_staff = interaction.user.guild_permissions.manage_channels or interaction.user.guild_permissions.administrator
+        if TICKET_SUPPORT_ROLE_ID and TICKET_SUPPORT_ROLE_ID.isdigit():
+            role = interaction.guild.get_role(int(TICKET_SUPPORT_ROLE_ID))
+            is_staff = is_staff or (role is not None and role in interaction.user.roles)
+        if interaction.user.id != record[1] and not is_staff:
+            await interaction.response.send_message("Somente o autor ou a equipe de suporte pode fechar este ticket.", ephemeral=True)
+            return
+        await bot.db.close_ticket(interaction.channel.id)
+        await interaction.channel.edit(name=f"fechado-{interaction.channel.name}"[:90], reason=f"Ticket fechado por {interaction.user}")
+        await interaction.channel.set_permissions(interaction.guild.default_role, view_channel=False)
+        await interaction.channel.set_permissions(interaction.user, send_messages=False, view_channel=True)
+        await interaction.response.send_message(f"Ticket fechado por {interaction.user.mention}.")
+        await send_mod_log(interaction.guild, "Ticket fechado", f"Canal: {interaction.channel.mention}\nResponsável: {interaction.user.mention}", discord.Color.dark_grey())
+
+
 def is_moderator() -> app_commands.Check:
     return app_commands.checks.has_permissions(manage_messages=True)
 
@@ -324,7 +454,7 @@ async def send_mod_log(guild: discord.Guild, title: str, description: str, color
 @bot.tree.command(name="ajuda", description="Mostra os comandos disponíveis")
 async def ajuda(interaction: discord.Interaction) -> None:
     embed = discord.Embed(title="Comandos do bot", color=discord.Color.blurple())
-    embed.add_field(name="Informação", value="`/ping`, `/servidor`, `/usuario`, `/avatar`, `/testboasvindas`, `/enviarregras`", inline=False)
+    embed.add_field(name="Informação", value="`/ping`, `/servidor`, `/usuario`, `/avatar`, `/testboasvindas`, `/enviarregras`, `/painelticket`", inline=False)
     embed.add_field(name="Moderação", value="`/limpar`, `/avisar`, `/avisos`, `/expulsar`, `/banir`, `/desbanir`, `/silenciar`, `/dessilenciar`, `/trancar`, `/destrancar`, `/slowmode`, `/sorteio`", inline=False)
     embed.set_footer(text="Comandos de moderação exigem a permissão apropriada.")
     await interaction.response.send_message(embed=embed, ephemeral=True)
@@ -383,6 +513,32 @@ async def enviarregras(interaction: discord.Interaction) -> None:
     embed.set_footer(text=f"Publicado por {interaction.user.display_name} • Leia antes de participar")
     await channel.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
     await interaction.response.send_message(f"Regras publicadas em {channel.mention}.", ephemeral=True)
+
+
+@bot.tree.command(name="painelticket", description="Publica o painel para abrir tickets")
+@app_commands.checks.has_permissions(manage_guild=True)
+async def painelticket(interaction: discord.Interaction) -> None:
+    if not interaction.guild or not isinstance(interaction.channel, discord.TextChannel):
+        await interaction.response.send_message("Use este comando em um canal de texto do servidor.", ephemeral=True)
+        return
+    embed = discord.Embed(
+        title="🎫 Atendimento",
+        description=(
+            "Precisa de ajuda? Clique no botão abaixo para abrir um ticket privado.\n\n"
+            "Explique seu problema com detalhes e aguarde a equipe. Não envie senhas, tokens ou dados pessoais."
+        ),
+        color=discord.Color.blurple(),
+    )
+    embed.set_footer(text=f"Atendimento de {interaction.guild.name}")
+    ticket_file = None
+    if TICKET_IMAGE_FILE and os.path.isfile(TICKET_IMAGE_FILE):
+        filename = os.path.basename(TICKET_IMAGE_FILE)
+        ticket_file = discord.File(TICKET_IMAGE_FILE, filename=filename)
+        embed.set_image(url=f"attachment://{filename}")
+    elif TICKET_IMAGE_URL and TICKET_IMAGE_URL.startswith(("http://", "https://")):
+        embed.set_image(url=TICKET_IMAGE_URL)
+    await interaction.channel.send(embed=embed, view=TicketPanelView(), file=ticket_file)
+    await interaction.response.send_message(f"Painel de tickets publicado em {interaction.channel.mention}.", ephemeral=True)
 
 
 @bot.tree.command(name="ping", description="Verifica a latência do bot")
