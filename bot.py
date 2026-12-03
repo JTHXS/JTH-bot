@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 import random
@@ -27,6 +28,7 @@ TICKET_CATEGORY_ID = os.getenv("TICKET_CATEGORY_ID")
 TICKET_SUPPORT_ROLE_ID = os.getenv("TICKET_SUPPORT_ROLE_ID")
 TICKET_IMAGE_URL = os.getenv("TICKET_IMAGE_URL")
 TICKET_IMAGE_FILE = os.getenv("TICKET_IMAGE_FILE", "assets/ticket.png")
+MEMBER_ROLE_ID = os.getenv("MEMBER_ROLE_ID")
 BLOCKED_WORDS = {word.strip().lower() for word in os.getenv("BLOCKED_WORDS", "").split(",") if word.strip()}
 SPAM_MESSAGE_LIMIT = max(3, int(os.getenv("SPAM_MESSAGE_LIMIT", "6")))
 SPAM_WINDOW_SECONDS = max(3, int(os.getenv("SPAM_WINDOW_SECONDS", "8")))
@@ -140,6 +142,28 @@ class Database:
                     closed_at TEXT
                 )
             """)
+            await db.execute("""
+                CREATE TABLE IF NOT EXISTS giveaway_sessions (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    guild_id INTEGER NOT NULL,
+                    channel_id INTEGER NOT NULL,
+                    message_id INTEGER NOT NULL DEFAULT 0,
+                    prize TEXT NOT NULL,
+                    winner_count INTEGER NOT NULL,
+                    ends_at TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'active',
+                    host_id INTEGER NOT NULL,
+                    winner_ids TEXT NOT NULL DEFAULT ''
+                )
+            """)
+            await db.execute("""
+                CREATE TABLE IF NOT EXISTS giveaway_entries (
+                    giveaway_id INTEGER NOT NULL,
+                    user_id INTEGER NOT NULL,
+                    joined_at TEXT NOT NULL,
+                    PRIMARY KEY (giveaway_id, user_id)
+                )
+            """)
             await db.commit()
 
     async def add_warning(self, guild_id: int, user_id: int, moderator_id: int, reason: str) -> int:
@@ -167,6 +191,65 @@ class Database:
             )
             await db.commit()
             return cursor.lastrowid or 0
+
+    async def create_giveaway(self, guild_id: int, channel_id: int, prize: str, winner_count: int, ends_at: str, host_id: int) -> int:
+        async with aiosqlite.connect(self.path) as db:
+            cursor = await db.execute(
+                "INSERT INTO giveaway_sessions (guild_id, channel_id, prize, winner_count, ends_at, host_id) VALUES (?, ?, ?, ?, ?, ?)",
+                (guild_id, channel_id, prize, winner_count, ends_at, host_id),
+            )
+            await db.commit()
+            return cursor.lastrowid or 0
+
+    async def set_giveaway_message(self, giveaway_id: int, message_id: int) -> None:
+        async with aiosqlite.connect(self.path) as db:
+            await db.execute("UPDATE giveaway_sessions SET message_id = ? WHERE id = ?", (message_id, giveaway_id))
+            await db.commit()
+
+    async def get_giveaway(self, giveaway_id: int) -> Optional[tuple]:
+        async with aiosqlite.connect(self.path) as db:
+            cursor = await db.execute(
+                "SELECT id, guild_id, channel_id, message_id, prize, winner_count, ends_at, status, host_id, winner_ids FROM giveaway_sessions WHERE id = ?",
+                (giveaway_id,),
+            )
+            return await cursor.fetchone()
+
+    async def get_active_giveaways(self) -> list[tuple]:
+        async with aiosqlite.connect(self.path) as db:
+            cursor = await db.execute(
+                "SELECT id, guild_id, channel_id, message_id, prize, winner_count, ends_at, status, host_id, winner_ids FROM giveaway_sessions WHERE status = 'active'"
+            )
+            return await cursor.fetchall()
+
+    async def add_giveaway_entry(self, giveaway_id: int, user_id: int) -> bool:
+        async with aiosqlite.connect(self.path) as db:
+            cursor = await db.execute(
+                "INSERT OR IGNORE INTO giveaway_entries (giveaway_id, user_id, joined_at) VALUES (?, ?, ?)",
+                (giveaway_id, user_id, utc_now()),
+            )
+            await db.commit()
+            return cursor.rowcount == 1
+
+    async def get_giveaway_entries(self, giveaway_id: int) -> list[int]:
+        async with aiosqlite.connect(self.path) as db:
+            cursor = await db.execute("SELECT user_id FROM giveaway_entries WHERE giveaway_id = ? ORDER BY joined_at", (giveaway_id,))
+            return [row[0] for row in await cursor.fetchall()]
+
+    async def end_giveaway(self, giveaway_id: int, winner_ids: list[int]) -> Optional[tuple]:
+        async with aiosqlite.connect(self.path) as db:
+            cursor = await db.execute(
+                "SELECT id, guild_id, channel_id, message_id, prize, winner_count, ends_at, status, host_id, winner_ids FROM giveaway_sessions WHERE id = ?",
+                (giveaway_id,),
+            )
+            row = await cursor.fetchone()
+            if not row or row[7] != "active":
+                return None
+            await db.execute(
+                "UPDATE giveaway_sessions SET status = 'ended', winner_ids = ? WHERE id = ? AND status = 'active'",
+                (",".join(str(user_id) for user_id in winner_ids), giveaway_id),
+            )
+            await db.commit()
+            return row
 
     async def get_open_ticket(self, guild_id: int, user_id: int) -> Optional[tuple]:
         async with aiosqlite.connect(self.path) as db:
@@ -211,11 +294,16 @@ class ProBot(commands.Bot):
         self.spam_tracker: defaultdict[tuple[int, int], deque[float]] = defaultdict(deque)
         self.join_tracker: defaultdict[int, deque[float]] = defaultdict(deque)
         self.raid_alerted: dict[int, float] = {}
+        self.giveaway_tasks: dict[int, asyncio.Task] = {}
 
     async def setup_hook(self) -> None:
         await self.db.setup()
         self.add_view(TicketPanelView())
         self.add_view(TicketCloseView())
+        for giveaway in await self.db.get_active_giveaways():
+            if giveaway[3]:
+                self.add_view(GiveawayView(giveaway[0]), message_id=giveaway[3])
+            self.schedule_giveaway(giveaway[0], giveaway[6])
         global_synced = await self.tree.sync()
         log.info("%d comandos globais sincronizados", len(global_synced))
         if GUILD_ID and GUILD_ID.isdigit():
@@ -225,8 +313,14 @@ class ProBot(commands.Bot):
             synced = await self.tree.sync(guild=guild)
             log.info("%d comandos sincronizados no servidor de testes %s", len(synced), GUILD_ID)
 
+    def schedule_giveaway(self, giveaway_id: int, ends_at: str) -> None:
+        old_task = self.giveaway_tasks.get(giveaway_id)
+        if old_task and not old_task.done():
+            old_task.cancel()
+        self.giveaway_tasks[giveaway_id] = asyncio.create_task(finish_giveaway_when_due(giveaway_id, ends_at))
+
     async def on_ready(self) -> None:
-        activity = discord.Game(name=os.getenv("BOT_STATUS", "Use /ajuda"))
+        activity = discord.Game(name=os.getenv("BOT_STATUS", "Use /regras"))
         await self.change_presence(status=discord.Status.online, activity=activity)
         log.info("Online como %s (ID %s)", self.user, self.user.id if self.user else "?")
 
@@ -472,8 +566,118 @@ class TicketCloseView(discord.ui.View):
         await send_mod_log(interaction.guild, "Ticket fechado", f"Canal: {interaction.channel.mention}\nResponsável: {interaction.user.mention}", discord.Color.dark_grey())
 
 
+def giveaway_embed(prize: str, winner_count: int, ends_at: str, giveaway_id: int, ended: bool = False, winners: Optional[list[int]] = None) -> discord.Embed:
+    if ended:
+        winner_text = ", ".join(f"<@{user_id}>" for user_id in (winners or [])) or "Nenhum participante"
+        embed = discord.Embed(title="🎉 Sorteio encerrado", color=discord.Color.dark_gold())
+        embed.add_field(name="Prêmio", value=prize, inline=False)
+        embed.add_field(name="Vencedor(es)", value=winner_text, inline=False)
+        embed.set_footer(text=f"Sorteio #{giveaway_id} finalizado")
+        return embed
+    embed = discord.Embed(title="🎉 Sorteio", description="Clique em **Participar** para entrar. Você pode consultar a lista de participantes a qualquer momento.", color=discord.Color.gold())
+    embed.add_field(name="Prêmio", value=prize, inline=False)
+    embed.add_field(name="Vencedores", value=str(winner_count), inline=True)
+    embed.add_field(name="Encerramento", value=f"<t:{int(datetime.fromisoformat(ends_at).timestamp())}:R>", inline=True)
+    embed.set_footer(text=f"Sorteio #{giveaway_id}")
+    return embed
+
+
+async def finish_giveaway_when_due(giveaway_id: int, ends_at: str) -> None:
+    try:
+        end_time = datetime.fromisoformat(ends_at)
+        delay = (end_time - datetime.now(timezone.utc)).total_seconds()
+        if delay > 0:
+            await asyncio.sleep(delay)
+        row = await bot.db.get_giveaway(giveaway_id)
+        if not row or row[7] != "active":
+            return
+        entries = await bot.db.get_giveaway_entries(giveaway_id)
+        winners = random.sample(entries, min(row[5], len(entries))) if entries else []
+        closed = await bot.db.end_giveaway(giveaway_id, winners)
+        if not closed:
+            return
+        winner_text = ", ".join(f"<@{user_id}>" for user_id in winners) or "ninguém (sem participantes)"
+        channel = bot.get_channel(row[2])
+        if channel is None:
+            try:
+                channel = await bot.fetch_channel(row[2])
+            except (discord.NotFound, discord.Forbidden):
+                channel = None
+        if channel and row[3]:
+            try:
+                message = await channel.fetch_message(row[3])
+                await message.edit(embed=giveaway_embed(row[4], row[5], row[6], giveaway_id, True, winners), view=None)
+            except (discord.NotFound, discord.Forbidden):
+                log.warning("Não foi possível atualizar a mensagem do sorteio #%s", giveaway_id)
+        if channel:
+            await channel.send(f"🎉 O sorteio do prêmio **{row[4]}** terminou! Vencedor(es): {winner_text}", allowed_mentions=discord.AllowedMentions(users=True))
+        guild = bot.get_guild(row[1])
+        if guild:
+            await send_mod_log(guild, "Sorteio encerrado", f"Sorteio: #{giveaway_id}\nPrêmio: {row[4]}\nVencedor(es): {winner_text}", discord.Color.gold())
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        log.exception("Erro ao encerrar o sorteio #%s", giveaway_id)
+
+
+class GiveawayView(discord.ui.View):
+    def __init__(self, giveaway_id: int):
+        super().__init__(timeout=None)
+        self.giveaway_id = giveaway_id
+        join_button = discord.ui.Button(label="Participar", emoji="🎟️", style=discord.ButtonStyle.success, custom_id=f"giveaway:join:{giveaway_id}")
+        list_button = discord.ui.Button(label="Participantes", emoji="👥", style=discord.ButtonStyle.secondary, custom_id=f"giveaway:list:{giveaway_id}")
+        join_button.callback = self.join_giveaway
+        list_button.callback = self.list_participants
+        self.add_item(join_button)
+        self.add_item(list_button)
+
+    async def join_giveaway(self, interaction: discord.Interaction) -> None:
+        row = await bot.db.get_giveaway(self.giveaway_id)
+        if not row or row[7] != "active":
+            await interaction.response.send_message("Este sorteio já foi encerrado.", ephemeral=True)
+            return
+        if datetime.now(timezone.utc) >= datetime.fromisoformat(row[6]):
+            await finish_giveaway_when_due(self.giveaway_id, row[6])
+            await interaction.response.send_message("Este sorteio acabou de ser encerrado.", ephemeral=True)
+            return
+        added = await bot.db.add_giveaway_entry(self.giveaway_id, interaction.user.id)
+        if added:
+            await interaction.response.send_message("Você entrou no sorteio! Boa sorte!", ephemeral=True)
+        else:
+            await interaction.response.send_message("Você já está participando deste sorteio.", ephemeral=True)
+
+    async def list_participants(self, interaction: discord.Interaction) -> None:
+        row = await bot.db.get_giveaway(self.giveaway_id)
+        if not row:
+            await interaction.response.send_message("Sorteio não encontrado.", ephemeral=True)
+            return
+        entries = await bot.db.get_giveaway_entries(self.giveaway_id)
+        mentions = [f"<@{user_id}>" for user_id in entries]
+        if not mentions:
+            text = "Ainda não há participantes."
+        else:
+            text = ", ".join(mentions)
+            if len(text) > 1800:
+                text = f"{text[:1800]}\n\n... e mais participantes."
+        await interaction.response.send_message(f"👥 **Participantes ({len(entries)})**\n{text}", ephemeral=True)
+
+
 def is_moderator() -> app_commands.Check:
     return app_commands.checks.has_permissions(manage_messages=True)
+
+
+def is_configured_member() -> app_commands.Check:
+    async def predicate(interaction: discord.Interaction) -> bool:
+        if not MEMBER_ROLE_ID or not MEMBER_ROLE_ID.isdigit():
+            return True
+        if not interaction.guild or not isinstance(interaction.user, discord.Member):
+            return False
+        if interaction.user.guild_permissions.manage_messages or interaction.user.guild_permissions.administrator:
+            return True
+        role = interaction.guild.get_role(int(MEMBER_ROLE_ID))
+        return role is not None and role in interaction.user.roles
+
+    return app_commands.check(predicate)
 
 
 async def send_mod_log(guild: discord.Guild, title: str, description: str, color: discord.Color = discord.Color.orange()) -> None:
@@ -488,80 +692,8 @@ async def send_mod_log(guild: discord.Guild, title: str, description: str, color
             log.warning("Sem permissão para enviar logs no canal %s", channel.id)
 
 
-@bot.tree.command(name="ajuda", description="Mostra os comandos disponíveis")
-async def ajuda(interaction: discord.Interaction) -> None:
-    embed = discord.Embed(title="Comandos do bot", color=discord.Color.blurple())
-    embed.add_field(name="Informação e comunidade", value="`/ping`, `/servidor`, `/usuario`, `/avatar`, `/regras`, `/enquete`, `/testboasvindas`, `/enviarregras`, `/painelticket`", inline=False)
-    embed.add_field(name="Diversão", value="`/bola8`, `/dado`, `/moeda`, `/escolher`, `/ship`, `/piada`", inline=False)
-    embed.add_field(name="Administração", value="`/anuncio`, `/configurarcomandos`", inline=False)
-    embed.add_field(name="Moderação", value="`/limpar`, `/avisar`, `/avisos`, `/expulsar`, `/banir`, `/desbanir`, `/silenciar`, `/dessilenciar`, `/trancar`, `/destrancar`, `/slowmode`, `/sorteio`", inline=False)
-    embed.set_footer(text="Comandos de moderação exigem a permissão apropriada.")
-    await interaction.response.send_message(embed=embed, ephemeral=True)
-
-
-def comandos_membros_embed(guild: discord.Guild) -> discord.Embed:
-    embed = discord.Embed(
-        title="📚 Comandos dos membros",
-        description="Use os comandos abaixo diretamente no Discord. Não é necessário executar `/ajuda`.",
-        color=discord.Color.blurple(),
-    )
-    embed.add_field(
-        name="Informações",
-        value=(
-            "`/ping` — verifica a latência do bot\n"
-            "`/servidor` — mostra informações do servidor\n"
-            "`/usuario` — mostra o perfil de um membro\n"
-            "`/avatar` — mostra o avatar de um membro\n"
-            "`/regras` — exibe as regras do servidor\n"
-            "`/enquete` — cria uma enquete"
-        ),
-        inline=False,
-    )
-    embed.add_field(
-        name="Diversão",
-        value=(
-            "`/bola8` — responde uma pergunta\n"
-            "`/dado` — rola um dado\n"
-            "`/moeda` — joga cara ou coroa\n"
-            "`/escolher` — escolhe uma opção aleatória\n"
-            "`/ship` — calcula compatibilidade\n"
-            "`/piada` — conta uma piada"
-        ),
-        inline=False,
-    )
-    embed.set_footer(text=f"Comandos disponíveis em {guild.name}")
-    return embed
-
-
-@bot.tree.command(name="configurarcomandos", description="Cria ou atualiza o canal com os comandos dos membros")
-@app_commands.describe(canal="Canal de texto onde a lista será publicada (opcional)")
-@app_commands.checks.has_permissions(manage_guild=True)
-async def configurarcomandos(interaction: discord.Interaction, canal: Optional[discord.TextChannel] = None) -> None:
-    if not interaction.guild:
-        await interaction.response.send_message("Este comando só funciona dentro de um servidor.", ephemeral=True)
-        return
-
-    guild = interaction.guild
-    destino = canal or discord.utils.get(guild.text_channels, name="📚・comandos")
-    criado = False
-    if destino is None:
-        destino = await guild.create_text_channel("📚・comandos", reason=f"Canal de comandos solicitado por {interaction.user}")
-        criado = True
-        await destino.set_permissions(guild.default_role, send_messages=False, view_channel=True)
-
-    mensagens_antigas = [mensagem async for mensagem in destino.history(limit=50) if mensagem.author.id == bot.user.id]
-    for mensagem_antiga in mensagens_antigas:
-        try:
-            await mensagem_antiga.delete()
-        except discord.NotFound:
-            pass
-
-    await destino.send(embed=comandos_membros_embed(guild), allowed_mentions=discord.AllowedMentions.none())
-    acao = "criado e publicado" if criado else "atualizado"
-    await interaction.response.send_message(f"Canal de comandos {acao}: {destino.mention}.", ephemeral=True)
-
-
 @bot.tree.command(name="regras", description="Exibe as regras do servidor")
+@is_configured_member()
 async def regras(interaction: discord.Interaction) -> None:
     if not interaction.guild or not RULES_CHANNEL_ID or not RULES_CHANNEL_ID.isdigit():
         await interaction.response.send_message("Configure RULES_CHANNEL_ID no Railway antes de usar este comando.", ephemeral=True)
@@ -744,11 +876,13 @@ async def painelticket(interaction: discord.Interaction) -> None:
 
 
 @bot.tree.command(name="ping", description="Verifica a latência do bot")
+@is_configured_member()
 async def ping(interaction: discord.Interaction) -> None:
     await interaction.response.send_message(f"Pong! Latência: **{round(bot.latency * 1000)} ms**", ephemeral=True)
 
 
 @bot.tree.command(name="servidor", description="Exibe informações do servidor")
+@is_configured_member()
 async def servidor(interaction: discord.Interaction) -> None:
     if not interaction.guild:
         await interaction.response.send_message("Este comando só funciona dentro de um servidor.", ephemeral=True)
@@ -765,6 +899,7 @@ async def servidor(interaction: discord.Interaction) -> None:
 
 
 @bot.tree.command(name="usuario", description="Exibe informações de um usuário")
+@is_configured_member()
 @app_commands.describe(membro="Usuário que você quer consultar")
 async def usuario(interaction: discord.Interaction, membro: Optional[discord.Member] = None) -> None:
     membro = membro or interaction.user
@@ -777,6 +912,7 @@ async def usuario(interaction: discord.Interaction, membro: Optional[discord.Mem
 
 
 @bot.tree.command(name="avatar", description="Mostra o avatar de um usuário")
+@is_configured_member()
 @app_commands.describe(membro="Usuário que você quer consultar")
 async def avatar(interaction: discord.Interaction, membro: Optional[discord.Member] = None) -> None:
     membro = membro or interaction.user
@@ -785,27 +921,8 @@ async def avatar(interaction: discord.Interaction, membro: Optional[discord.Memb
     await interaction.response.send_message(embed=embed)
 
 
-@bot.tree.command(name="bola8", description="Responde sua pergunta como uma bola mágica")
-@app_commands.describe(pergunta="Faça uma pergunta de sim ou não")
-async def bola8(interaction: discord.Interaction, pergunta: app_commands.Range[str, 1, 300]) -> None:
-    respostas = [
-        "Com certeza!",
-        "Sim, sem dúvidas.",
-        "As chances são boas.",
-        "Talvez... tente novamente depois.",
-        "Não conte com isso.",
-        "A resposta é não.",
-        "Não consigo prever isso agora.",
-        "Pergunte novamente mais tarde.",
-    ]
-    embed = discord.Embed(title="🎱 Bola mágica", color=discord.Color.purple())
-    embed.add_field(name="Pergunta", value=pergunta, inline=False)
-    embed.add_field(name="Resposta", value=f"**{random.choice(respostas)}**", inline=False)
-    embed.set_footer(text=f"Perguntado por {interaction.user.display_name}")
-    await interaction.response.send_message(embed=embed)
-
-
 @bot.tree.command(name="dado", description="Rola um dado com a quantidade de lados escolhida")
+@is_configured_member()
 @app_commands.describe(lados="Quantidade de lados do dado, entre 2 e 100")
 async def dado(interaction: discord.Interaction, lados: app_commands.Range[int, 2, 100] = 6) -> None:
     resultado = random.randint(1, lados)
@@ -813,12 +930,14 @@ async def dado(interaction: discord.Interaction, lados: app_commands.Range[int, 
 
 
 @bot.tree.command(name="moeda", description="Joga uma moeda para decidir entre cara e coroa")
+@is_configured_member()
 async def moeda(interaction: discord.Interaction) -> None:
     resultado = random.choice(("Cara", "Coroa"))
     await interaction.response.send_message(f"🪙 A moeda caiu em **{resultado}**!")
 
 
 @bot.tree.command(name="escolher", description="Escolhe aleatoriamente uma opção da sua lista")
+@is_configured_member()
 @app_commands.describe(opcoes="Opções separadas por vírgula, por exemplo: pizza, hambúrguer, sushi")
 async def escolher(interaction: discord.Interaction, opcoes: app_commands.Range[str, 3, 1000]) -> None:
     lista = [opcao.strip() for opcao in opcoes.split(",") if opcao.strip()]
@@ -829,63 +948,33 @@ async def escolher(interaction: discord.Interaction, opcoes: app_commands.Range[
     await interaction.response.send_message(f"🤔 Entre as opções informadas, eu escolho: **{escolhida}**")
 
 
-@bot.tree.command(name="ship", description="Calcula uma compatibilidade divertida entre duas pessoas")
-@app_commands.describe(pessoa1="Primeira pessoa", pessoa2="Segunda pessoa")
-async def ship(interaction: discord.Interaction, pessoa1: discord.Member, pessoa2: discord.Member) -> None:
-    # O resultado é estável para o mesmo par dentro do servidor, evitando mudar ao repetir o comando.
-    seed = f"{interaction.guild_id}:{min(pessoa1.id, pessoa2.id)}:{max(pessoa1.id, pessoa2.id)}"
-    porcentagem = random.Random(seed).randint(0, 100)
-    if porcentagem >= 80:
-        mensagem = "Combinação perfeita! 💖"
-    elif porcentagem >= 50:
-        mensagem = "Tem potencial! ✨"
-    elif porcentagem >= 25:
-        mensagem = "Talvez com um pouco de esforço... 🙂"
-    else:
-        mensagem = "Melhor ficarem só na amizade! 😅"
-    await interaction.response.send_message(
-        f"💘 Compatibilidade entre {pessoa1.mention} e {pessoa2.mention}: **{porcentagem}%**\n{mensagem}"
-    )
-
-
-@bot.tree.command(name="piada", description="Conta uma piada aleatória")
-async def piada(interaction: discord.Interaction) -> None:
-    piadas = [
-        "Por que o computador foi ao médico? Porque estava com um vírus.",
-        "O que o zero disse para o oito? Belo cinto!",
-        "Qual é o café mais perigoso? O ex-presso.",
-        "Por que o livro de matemática ficou triste? Porque tinha muitos problemas.",
-        "O que o tomate foi fazer no banco? Tirar extrato.",
-        "Qual é o animal que não vale nada? O javali.",
-    ]
-    await interaction.response.send_message(f"😂 {random.choice(piadas)}")
-
-
-@bot.tree.command(name="sorteio", description="Escolhe aleatoriamente um membro do servidor")
+@bot.tree.command(name="sorteio", description="Cria um sorteio com participação e encerramento automático")
 @is_moderator()
-async def sorteio(interaction: discord.Interaction) -> None:
-    if not interaction.guild:
-        await interaction.response.send_message("Este comando só funciona dentro de um servidor.", ephemeral=True)
+@app_commands.describe(
+    premio="Prêmio do sorteio",
+    vencedores="Quantidade de vencedores, entre 1 e 10",
+    duracao="Duração em minutos, entre 1 e 10080 (7 dias)",
+)
+async def sorteio(
+    interaction: discord.Interaction,
+    premio: app_commands.Range[str, 1, 500],
+    vencedores: app_commands.Range[int, 1, 10],
+    duracao: app_commands.Range[int, 1, 10080],
+) -> None:
+    if not interaction.guild or not isinstance(interaction.channel, discord.TextChannel):
+        await interaction.response.send_message("Este comando só funciona em um canal de texto do servidor.", ephemeral=True)
         return
-
-    participantes = [membro for membro in interaction.guild.members if not membro.bot]
-    if not participantes:
-        await interaction.response.send_message("Não encontrei membros elegíveis para o sorteio.", ephemeral=True)
-        return
-
-    vencedor = random.choice(participantes)
-    sorteio_id = await bot.db.add_giveaway(interaction.guild.id, vencedor.id, interaction.user.id)
-    embed = discord.Embed(title="Sorteio realizado", color=discord.Color.gold())
-    embed.description = f"O membro escolhido foi: **{vencedor.mention}**"
-    embed.add_field(name="Participantes", value=str(len(participantes)))
-    embed.set_footer(text=f"Sorteio #{sorteio_id} • Realizado por {interaction.user.display_name}")
-    await interaction.response.send_message(embed=embed)
-    await send_mod_log(
-        interaction.guild,
-        "Sorteio realizado",
-        f"Moderador: {interaction.user.mention}\nVencedor: {vencedor.mention}\nParticipantes: {len(participantes)}\nRegistro: #{sorteio_id}",
-        discord.Color.gold(),
+    await interaction.response.defer(ephemeral=True)
+    ends_at = (datetime.now(timezone.utc) + timedelta(minutes=duracao)).isoformat()
+    sorteio_id = await bot.db.create_giveaway(interaction.guild.id, interaction.channel.id, premio, vencedores, ends_at, interaction.user.id)
+    message = await interaction.channel.send(
+        embed=giveaway_embed(premio, vencedores, ends_at, sorteio_id),
+        view=GiveawayView(sorteio_id),
+        allowed_mentions=discord.AllowedMentions.none(),
     )
+    await bot.db.set_giveaway_message(sorteio_id, message.id)
+    bot.schedule_giveaway(sorteio_id, ends_at)
+    await interaction.followup.send(f"Sorteio #{sorteio_id} criado em {interaction.channel.mention}.", ephemeral=True)
 
 
 @bot.tree.command(name="limpar", description="Apaga mensagens recentes do canal")
@@ -1038,6 +1127,8 @@ async def on_app_command_error(interaction: discord.Interaction, error: app_comm
         message = "Eu não tenho as permissões necessárias para executar esta ação."
     elif isinstance(error, app_commands.CommandOnCooldown):
         message = f"Aguarde {error.retry_after:.1f}s antes de tentar novamente."
+    elif isinstance(error, app_commands.CheckFailure):
+        message = "Você precisa do cargo de membro configurado para usar este comando."
     else:
         log.exception("Erro em comando slash", exc_info=error)
         message = "Ocorreu um erro inesperado. Verifique os logs do bot."
