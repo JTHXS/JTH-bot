@@ -526,13 +526,26 @@ async def configurarcomandos(interaction: discord.Interaction, canal: Optional[d
 
 @bot.tree.command(name="regras", description="Exibe as regras do servidor")
 async def regras(interaction: discord.Interaction) -> None:
+    if not interaction.guild or not RULES_CHANNEL_ID or not RULES_CHANNEL_ID.isdigit():
+        await interaction.response.send_message("Configure RULES_CHANNEL_ID no Railway antes de usar este comando.", ephemeral=True)
+        return
+    canal_regras = interaction.guild.get_channel(int(RULES_CHANNEL_ID))
+    if not isinstance(canal_regras, discord.TextChannel):
+        await interaction.response.send_message("Não encontrei o canal de regras configurado.", ephemeral=True)
+        return
     embed = discord.Embed(
-        title="📜 Regras do servidor",
-        description=RULES_TEXT,
+        title="📜 Leia as regras do servidor",
+        description="Clique no botão abaixo para abrir o canal oficial de regras e leia tudo antes de participar.",
         color=discord.Color.from_rgb(88, 101, 242),
     )
-    embed.set_footer(text="Leia e respeite as regras para participar da comunidade.")
-    await interaction.response.send_message(embed=embed, allowed_mentions=discord.AllowedMentions.none())
+    embed.set_footer(text="Respeite as regras para participar da comunidade.")
+    view = discord.ui.View(timeout=None)
+    view.add_item(discord.ui.Button(
+        label="📜 Abrir canal de regras",
+        style=discord.ButtonStyle.link,
+        url=f"https://discord.com/channels/{interaction.guild.id}/{canal_regras.id}",
+    ))
+    await interaction.response.send_message(embed=embed, view=view, allowed_mentions=discord.AllowedMentions.none())
 
 
 @bot.tree.command(name="enquete", description="Cria uma enquete com duas ou mais opções")
@@ -543,6 +556,7 @@ async def regras(interaction: discord.Interaction) -> None:
     opcao3="Terceira opção (opcional)",
     opcao4="Quarta opção (opcional)",
 )
+@is_moderator()
 async def enquete(
     interaction: discord.Interaction,
     pergunta: app_commands.Range[str, 1, 250],
