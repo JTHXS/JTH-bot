@@ -18,8 +18,12 @@ Bot de Discord em Python com comandos slash, moderação e histórico de advert�
 - Mensagem de boas-vindas com embed, avatar, contador de membros e botão opcional para regras.
 - Filtro opcional de links e palavras, anti-spam com timeout e alerta de possível raid.
 - Sistema de verificação por botão, configurado no próprio Discord com `/configurarverificacao`.
-- Canal de música exclusivo para verificados, fila e comandos de tocar, listar, pular e sair.
-- Sistema AFK configurável para mover membros inativos, com isenção automática do canal de música.
+- Sistema AFK configurável para mover membros inativos em chamadas de voz.
+- `/sugestao` publica sugestões com votação persistente por botões.
+- `/configurarautorole` configura um cargo automático separado da verificação.
+- `/prioridadeticket` define prioridade baixa, normal, alta ou urgente em tickets abertos.
+- `/statusbot` mostra latência, servidores, banco e tarefas automáticas.
+- Backup local periódico do SQLite em `data/backups/`, mantendo os sete arquivos mais recentes.
 - Respostas de erro amigáveis e dados persistentes em `data/bot.db`.
 
 ## 1. Criar o bot no Discord
@@ -79,30 +83,31 @@ O bot publicará um painel com o botão **Verificar-se**, salvará a configuraç
 
 Se `TICKET_CATEGORY_ID` estiver configurado, a categoria de tickets e seus canais serão preservados para não expor tickets privados. Ao usar a verificação, a configuração salva no Discord passa a definir o cargo dos comandos públicos; `MEMBER_ROLE_ID` continua como alternativa caso a verificação ainda não tenha sido configurada.
 
-### Música e AFK
+### Sistema AFK para chamadas de voz
 
-Depois de configurar a verificação, um administrador pode configurar o canal de voz exclusivo para membros verificados:
-
-```text
-/configurarmusica canal:#Sala de Música
-```
-
-O bot aplicará as permissões no canal. Para usar a música, o membro verificado entra nessa sala e usa, por exemplo:
-
-```text
-/musica acao:Tocar busca:lofi hip hop
-/musica acao:Fila
-/musica acao:Pular
-/musica acao:Parar e sair
-```
-
-O campo `busca` aceita um link ou uma pesquisa. Para configurar o canal AFK e o tempo de inatividade:
+Para configurar o canal AFK e o tempo de inatividade:
 
 ```text
 /configurarafk canal:#AFK minutos:5
 ```
 
-O bot move membros inativos das outras chamadas para o canal AFK. Ele não move administradores e nunca move ninguém que esteja no canal de música. O bot precisa de **Conectar**, **Falar**, **Mover membros** e **Gerenciar canais**. O Railway instalará `PyNaCl` e `yt-dlp`; o FFmpeg deve estar disponível no ambiente de execução.
+O bot move membros inativos das chamadas de voz para o canal AFK e não move administradores. Ele precisa de **Ver canais**, **Mover membros** e **Gerenciar canais**.
+
+### Novos comandos
+
+Membros autorizados podem usar `/sugestao texto:...`; a sugestão é publicada no canal atual com botões de apoio e rejeição, e os votos continuam disponíveis depois de reiniciar o bot.
+
+Administradores podem usar `/configurarautorole cargo:@Novato` para entregar um cargo a novos membros. Esse cargo é independente do cargo entregue pelo painel de verificação.
+
+A equipe pode usar `/prioridadeticket nivel:Alta` dentro de um ticket aberto. O nível aparece no início do nome do canal e é registrado nos logs.
+
+`/statusbot` é um diagnóstico rápido. Para validar o banco e os comandos localmente, execute:
+
+```bash
+python test_bot.py
+```
+
+As alterações de `/configurarverificacao`, `/configurarafk` e `/configurarautorole` são salvas em uma auditoria SQLite e também enviadas ao canal de moderação quando `MOD_LOG_CHANNEL_ID` estiver configurado.
 
 ### Proteções automáticas
 

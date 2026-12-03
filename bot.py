@@ -5,6 +5,7 @@ import logging
 import os
 import random
 import re
+import shutil
 import time
 from collections import defaultdict, deque
 from datetime import datetime, timedelta, timezone
@@ -181,6 +182,43 @@ class Database:
                     created_at TEXT NOT NULL
                 )
             """)
+            await db.execute("""
+                CREATE TABLE IF NOT EXISTS auto_role_configs (
+                    guild_id INTEGER PRIMARY KEY,
+                    role_id INTEGER NOT NULL,
+                    created_at TEXT NOT NULL
+                )
+            """)
+            await db.execute("""
+                CREATE TABLE IF NOT EXISTS suggestions (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    guild_id INTEGER NOT NULL,
+                    channel_id INTEGER NOT NULL,
+                    message_id INTEGER NOT NULL,
+                    author_id INTEGER NOT NULL,
+                    content TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'open',
+                    created_at TEXT NOT NULL
+                )
+            """)
+            await db.execute("""
+                CREATE TABLE IF NOT EXISTS suggestion_votes (
+                    suggestion_id INTEGER NOT NULL,
+                    user_id INTEGER NOT NULL,
+                    vote INTEGER NOT NULL,
+                    PRIMARY KEY (suggestion_id, user_id)
+                )
+            """)
+            await db.execute("""
+                CREATE TABLE IF NOT EXISTS config_audit (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    guild_id INTEGER NOT NULL,
+                    actor_id INTEGER NOT NULL,
+                    action TEXT NOT NULL,
+                    details TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                )
+            """)
             await db.commit()
 
     async def add_warning(self, guild_id: int, user_id: int, moderator_id: int, reason: str) -> int:
@@ -333,6 +371,69 @@ class Database:
             cursor = await db.execute("SELECT guild_id, channel_id, timeout_minutes FROM afk_configs WHERE guild_id = ?", (guild_id,))
             return await cursor.fetchone()
 
+    async def set_auto_role_config(self, guild_id: int, role_id: int) -> None:
+        async with aiosqlite.connect(self.path) as db:
+            await db.execute(
+                "INSERT INTO auto_role_configs (guild_id, role_id, created_at) VALUES (?, ?, ?) "
+                "ON CONFLICT(guild_id) DO UPDATE SET role_id = excluded.role_id",
+                (guild_id, role_id, utc_now()),
+            )
+            await db.commit()
+
+    async def get_auto_role_config(self, guild_id: int) -> Optional[tuple]:
+        async with aiosqlite.connect(self.path) as db:
+            cursor = await db.execute("SELECT guild_id, role_id FROM auto_role_configs WHERE guild_id = ?", (guild_id,))
+            return await cursor.fetchone()
+
+    async def create_suggestion(self, guild_id: int, channel_id: int, author_id: int, content: str) -> int:
+        async with aiosqlite.connect(self.path) as db:
+            cursor = await db.execute(
+                "INSERT INTO suggestions (guild_id, channel_id, message_id, author_id, content, created_at) VALUES (?, ?, 0, ?, ?, ?)",
+                (guild_id, channel_id, author_id, content, utc_now()),
+            )
+            await db.commit()
+            return cursor.lastrowid or 0
+
+    async def set_suggestion_message(self, suggestion_id: int, message_id: int) -> None:
+        async with aiosqlite.connect(self.path) as db:
+            await db.execute("UPDATE suggestions SET message_id = ? WHERE id = ?", (message_id, suggestion_id))
+            await db.commit()
+
+    async def get_suggestion(self, suggestion_id: int) -> Optional[tuple]:
+        async with aiosqlite.connect(self.path) as db:
+            cursor = await db.execute(
+                "SELECT id, guild_id, channel_id, message_id, author_id, content, status FROM suggestions WHERE id = ?",
+                (suggestion_id,),
+            )
+            return await cursor.fetchone()
+
+    async def get_open_suggestions(self) -> list[tuple]:
+        async with aiosqlite.connect(self.path) as db:
+            cursor = await db.execute("SELECT id, guild_id, channel_id, message_id, author_id, content, status FROM suggestions WHERE status = 'open' AND message_id != 0")
+            return await cursor.fetchall()
+
+    async def vote_suggestion(self, suggestion_id: int, user_id: int, vote: int) -> tuple[bool, int, int]:
+        async with aiosqlite.connect(self.path) as db:
+            cursor = await db.execute("SELECT vote FROM suggestion_votes WHERE suggestion_id = ? AND user_id = ?", (suggestion_id, user_id))
+            previous = await cursor.fetchone()
+            if previous and previous[0] == vote:
+                return False, 0, 0
+            if previous:
+                await db.execute("UPDATE suggestion_votes SET vote = ? WHERE suggestion_id = ? AND user_id = ?", (vote, suggestion_id, user_id))
+            else:
+                await db.execute("INSERT INTO suggestion_votes (suggestion_id, user_id, vote) VALUES (?, ?, ?)", (suggestion_id, user_id, vote))
+            cursor = await db.execute("SELECT COUNT(*) FROM suggestion_votes WHERE suggestion_id = ? AND vote = 1", (suggestion_id,))
+            up = (await cursor.fetchone())[0]
+            cursor = await db.execute("SELECT COUNT(*) FROM suggestion_votes WHERE suggestion_id = ? AND vote = -1", (suggestion_id,))
+            down = (await cursor.fetchone())[0]
+            await db.commit()
+            return True, up, down
+
+    async def audit_config(self, guild_id: int, actor_id: int, action: str, details: str) -> None:
+        async with aiosqlite.connect(self.path) as db:
+            await db.execute("INSERT INTO config_audit (guild_id, actor_id, action, details, created_at) VALUES (?, ?, ?, ?, ?)", (guild_id, actor_id, action, details, utc_now()))
+            await db.commit()
+
 class ProBot(commands.Bot):
     def __init__(self) -> None:
         super().__init__(command_prefix="!", intents=intents, help_command=None)
@@ -345,6 +446,7 @@ class ProBot(commands.Bot):
         self.giveaway_tasks: dict[int, asyncio.Task] = {}
         self.voice_activity: dict[tuple[int, int], float] = {}
         self.afk_task: Optional[asyncio.Task] = None
+        self.backup_task: Optional[asyncio.Task] = None
 
     async def setup_hook(self) -> None:
         await self.db.setup()
@@ -355,7 +457,10 @@ class ProBot(commands.Bot):
             if giveaway[3]:
                 self.add_view(GiveawayView(giveaway[0]), message_id=giveaway[3])
             self.schedule_giveaway(giveaway[0], giveaway[6])
+        for suggestion in await self.db.get_open_suggestions():
+            self.add_view(SuggestionView(suggestion[0]), message_id=suggestion[3])
         self.afk_task = asyncio.create_task(self.afk_watcher())
+        self.backup_task = asyncio.create_task(self.database_backup_loop())
         global_synced = await self.tree.sync()
         log.info("%d comandos globais sincronizados", len(global_synced))
         if GUILD_ID and GUILD_ID.isdigit():
@@ -399,12 +504,36 @@ class ProBot(commands.Bot):
                             log.warning("Não foi possível mover %s para o canal AFK", member.id)
             await asyncio.sleep(30)
 
+    async def database_backup_loop(self) -> None:
+        await self.wait_until_ready()
+        while not self.is_closed():
+            try:
+                if os.path.isfile(DB_PATH):
+                    backup_dir = os.path.join(os.path.dirname(DB_PATH), "backups")
+                    os.makedirs(backup_dir, exist_ok=True)
+                    destination = os.path.join(backup_dir, f"bot-{datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S')}.db")
+                    shutil.copy2(DB_PATH, destination)
+                    backups = sorted((os.path.join(backup_dir, name) for name in os.listdir(backup_dir)), key=os.path.getmtime, reverse=True)
+                    for old_backup in backups[7:]:
+                        os.remove(old_backup)
+            except OSError:
+                log.exception("Não foi possível criar backup do banco SQLite")
+            await asyncio.sleep(6 * 60 * 60)
+
     async def on_ready(self) -> None:
         activity = discord.Game(name=os.getenv("BOT_STATUS", "Use /regras"))
         await self.change_presence(status=discord.Status.online, activity=activity)
         log.info("Online como %s (ID %s)", self.user, self.user.id if self.user else "?")
 
     async def on_member_join(self, member: discord.Member) -> None:
+        auto_role = await self.db.get_auto_role_config(member.guild.id)
+        if auto_role:
+            role = member.guild.get_role(auto_role[1])
+            if role and member.guild.me and role < member.guild.me.top_role:
+                try:
+                    await member.add_roles(role, reason="Cargo automático de entrada")
+                except discord.Forbidden:
+                    log.warning("Não foi possível aplicar o cargo automático %s", role.id)
         if WELCOME_CHANNEL_ID and WELCOME_CHANNEL_ID.isdigit():
             welcome_channel = member.guild.get_channel(int(WELCOME_CHANNEL_ID))
             if isinstance(welcome_channel, discord.TextChannel):
@@ -687,6 +816,39 @@ class VerificationView(discord.ui.View):
         await send_mod_log(interaction.guild, "Membro verificado", f"Membro: {interaction.user.mention}\nCargo: {role.mention}", discord.Color.green())
 
 
+class SuggestionView(discord.ui.View):
+    def __init__(self, suggestion_id: int):
+        super().__init__(timeout=None)
+        self.suggestion_id = suggestion_id
+        approve = discord.ui.Button(label="Apoiar", emoji="👍", style=discord.ButtonStyle.success, custom_id=f"suggestion:up:{suggestion_id}")
+        reject = discord.ui.Button(label="Não apoiar", emoji="👎", style=discord.ButtonStyle.danger, custom_id=f"suggestion:down:{suggestion_id}")
+        approve.callback = self.vote_up
+        reject.callback = self.vote_down
+        self.add_item(approve)
+        self.add_item(reject)
+
+    async def _vote(self, interaction: discord.Interaction, vote: int) -> None:
+        suggestion = await bot.db.get_suggestion(self.suggestion_id)
+        if not suggestion or suggestion[6] != "open":
+            await interaction.response.send_message("Esta sugestão não está mais aberta para votação.", ephemeral=True)
+            return
+        changed, up, down = await bot.db.vote_suggestion(self.suggestion_id, interaction.user.id, vote)
+        if not changed:
+            await interaction.response.send_message("Seu voto já está registrado dessa forma.", ephemeral=True)
+            return
+        await interaction.response.send_message(f"Voto registrado. Resultado atual: 👍 {up} | 👎 {down}.", ephemeral=True)
+        if interaction.message:
+            embed = interaction.message.embeds[0] if interaction.message.embeds else discord.Embed(title="Sugestão")
+            embed.set_field_at(1, name="Votação", value=f"👍 {up}  |  👎 {down}", inline=False) if len(embed.fields) > 1 else embed.add_field(name="Votação", value=f"👍 {up}  |  👎 {down}", inline=False)
+            await interaction.message.edit(embed=embed)
+
+    async def vote_up(self, interaction: discord.Interaction) -> None:
+        await self._vote(interaction, 1)
+
+    async def vote_down(self, interaction: discord.Interaction) -> None:
+        await self._vote(interaction, -1)
+
+
 def giveaway_embed(prize: str, winner_count: int, ends_at: str, giveaway_id: int, ended: bool = False, winners: Optional[list[int]] = None) -> discord.Embed:
     if ended:
         winner_text = ", ".join(f"<@{user_id}>" for user_id in (winners or [])) or "Nenhum participante"
@@ -815,6 +977,54 @@ async def send_mod_log(guild: discord.Guild, title: str, description: str, color
             log.warning("Sem permissão para enviar logs no canal %s", channel.id)
 
 
+def suggestion_embed(suggestion_id: int, author: discord.Member, content: str) -> discord.Embed:
+    embed = discord.Embed(title=f"💡 Sugestão #{suggestion_id}", description=content, color=discord.Color.blurple())
+    embed.add_field(name="Autor", value=author.mention, inline=True)
+    embed.add_field(name="Votação", value="👍 0  |  👎 0", inline=False)
+    embed.set_footer(text="Use os botões para votar. Cada pessoa pode ter um voto ativo.")
+    return embed
+
+
+@bot.tree.command(name="sugestao", description="Envia uma sugestão para a comunidade votar")
+@is_configured_member()
+async def sugestao(interaction: discord.Interaction, texto: app_commands.Range[str, 5, 1500]) -> None:
+    if not interaction.guild or not isinstance(interaction.channel, discord.TextChannel) or not isinstance(interaction.user, discord.Member):
+        await interaction.response.send_message("Use este comando em um canal de texto do servidor.", ephemeral=True)
+        return
+    suggestion_id = await bot.db.create_suggestion(interaction.guild.id, interaction.channel.id, interaction.user.id, texto)
+    embed = suggestion_embed(suggestion_id, interaction.user, texto)
+    message = await interaction.channel.send(embed=embed, view=SuggestionView(suggestion_id))
+    await bot.db.set_suggestion_message(suggestion_id, message.id)
+    await interaction.response.send_message(f"Sugestão publicada: {message.jump_url}", ephemeral=True)
+
+
+@bot.tree.command(name="configurarautorole", description="Configura um cargo automático para novos membros")
+@app_commands.checks.has_permissions(manage_guild=True)
+async def configurarautorole(interaction: discord.Interaction, cargo: discord.Role) -> None:
+    if not interaction.guild or not interaction.guild.me:
+        await interaction.response.send_message("Este comando só funciona dentro de um servidor.", ephemeral=True)
+        return
+    if cargo.is_default() or cargo.managed or cargo >= interaction.guild.me.top_role:
+        await interaction.response.send_message("Escolha um cargo normal abaixo do cargo do bot.", ephemeral=True)
+        return
+    await bot.db.set_auto_role_config(interaction.guild.id, cargo.id)
+    await bot.db.audit_config(interaction.guild.id, interaction.user.id, "autorole", f"Cargo configurado: {cargo.id}")
+    await send_mod_log(interaction.guild, "Configuração alterada", f"Responsável: {interaction.user.mention}\nAutorole: {cargo.mention}", discord.Color.blue())
+    await interaction.response.send_message(f"✅ Novos membros receberão automaticamente {cargo.mention}. Isso é separado da verificação.", ephemeral=True)
+
+
+@bot.tree.command(name="statusbot", description="Mostra o status operacional do bot")
+async def statusbot(interaction: discord.Interaction) -> None:
+    db_ok = os.path.isfile(DB_PATH)
+    embed = discord.Embed(title="📊 Status do bot", color=discord.Color.green() if db_ok else discord.Color.red())
+    embed.add_field(name="Latência", value=f"{round(bot.latency * 1000)} ms", inline=True)
+    embed.add_field(name="Servidores", value=str(len(bot.guilds)), inline=True)
+    embed.add_field(name="Banco SQLite", value="OK" if db_ok else "Não encontrado", inline=True)
+    embed.add_field(name="AFK", value="Ativo" if bot.afk_task and not bot.afk_task.done() else "Inativo", inline=True)
+    embed.set_footer(text=f"Python {os.sys.version.split()[0]}")
+    await interaction.response.send_message(embed=embed, ephemeral=True)
+
+
 @bot.tree.command(name="configurarafk", description="Configura o canal e o tempo para mover membros inativos")
 @app_commands.checks.has_permissions(manage_guild=True)
 async def configurarafk(interaction: discord.Interaction, canal: discord.VoiceChannel, minutos: app_commands.Range[int, 1, 120] = 5) -> None:
@@ -822,10 +1032,37 @@ async def configurarafk(interaction: discord.Interaction, canal: discord.VoiceCh
         await interaction.response.send_message("Este comando só funciona dentro de um servidor.", ephemeral=True)
         return
     await bot.db.set_afk_config(interaction.guild.id, canal.id, minutos)
+    await bot.db.audit_config(interaction.guild.id, interaction.user.id, "afk", f"Canal: {canal.id}; minutos: {minutos}")
+    await send_mod_log(interaction.guild, "Configuração alterada", f"Responsável: {interaction.user.mention}\nAFK: {canal.mention} após {minutos} minuto(s)", discord.Color.blue())
     await interaction.response.send_message(
         f"💤 AFK configurado em {canal.mention}: membros inativos por {minutos} minuto(s) serão movidos para lá.",
         ephemeral=True,
     )
+
+
+@bot.tree.command(name="prioridadeticket", description="Define a prioridade do ticket atual")
+@app_commands.choices(nivel=[
+    app_commands.Choice(name="Baixa", value="baixa"),
+    app_commands.Choice(name="Normal", value="normal"),
+    app_commands.Choice(name="Alta", value="alta"),
+    app_commands.Choice(name="Urgente", value="urgente"),
+])
+async def prioridadeticket(interaction: discord.Interaction, nivel: app_commands.Choice[str]) -> None:
+    if not interaction.guild or not isinstance(interaction.channel, discord.TextChannel):
+        await interaction.response.send_message("Use este comando dentro de um ticket.", ephemeral=True)
+        return
+    record = await bot.db.get_ticket_by_channel(interaction.channel.id)
+    is_staff = interaction.user.guild_permissions.manage_channels or interaction.user.guild_permissions.administrator
+    if TICKET_SUPPORT_ROLE_ID and TICKET_SUPPORT_ROLE_ID.isdigit():
+        role = interaction.guild.get_role(int(TICKET_SUPPORT_ROLE_ID))
+        is_staff = is_staff or (role is not None and role in getattr(interaction.user, "roles", []))
+    if not record or record[2] != "open" or not is_staff:
+        await interaction.response.send_message("Somente a equipe pode definir a prioridade de um ticket aberto.", ephemeral=True)
+        return
+    base_name = re.sub(r"^(baixa|normal|alta|urgente)-", "", interaction.channel.name)
+    await interaction.channel.edit(name=f"{nivel.value}-{base_name}"[:90], reason=f"Prioridade definida por {interaction.user}")
+    await send_mod_log(interaction.guild, "Prioridade de ticket alterada", f"Canal: {interaction.channel.mention}\nNível: {nivel.name}\nResponsável: {interaction.user.mention}", discord.Color.orange())
+    await interaction.response.send_message(f"Prioridade definida como **{nivel.name}**.")
 
 
 @bot.tree.command(name="configurarverificacao", description="Configura o canal e o cargo liberado após a verificação")
@@ -868,6 +1105,8 @@ async def configurarverificacao(interaction: discord.Interaction, canal: discord
         return
 
     await bot.db.set_verification_config(interaction.guild.id, canal.id, cargo.id, message.id)
+    await bot.db.audit_config(interaction.guild.id, interaction.user.id, "verificacao", f"Canal: {canal.id}; cargo: {cargo.id}")
+    await send_mod_log(interaction.guild, "Configuração alterada", f"Responsável: {interaction.user.mention}\nVerificação: {canal.mention}\nCargo: {cargo.mention}", discord.Color.blue())
     changed = 0
     skipped = 0
     failed = 0
