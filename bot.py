@@ -12,6 +12,7 @@ from typing import Optional
 
 import aiosqlite
 import discord
+import yt_dlp
 from discord import app_commands
 from discord.ext import commands
 from dotenv import load_dotenv
@@ -173,6 +174,21 @@ class Database:
                     created_at TEXT NOT NULL
                 )
             """)
+            await db.execute("""
+                CREATE TABLE IF NOT EXISTS music_configs (
+                    guild_id INTEGER PRIMARY KEY,
+                    channel_id INTEGER NOT NULL,
+                    created_at TEXT NOT NULL
+                )
+            """)
+            await db.execute("""
+                CREATE TABLE IF NOT EXISTS afk_configs (
+                    guild_id INTEGER PRIMARY KEY,
+                    channel_id INTEGER NOT NULL,
+                    timeout_minutes INTEGER NOT NULL DEFAULT 5,
+                    created_at TEXT NOT NULL
+                )
+            """)
             await db.commit()
 
     async def add_warning(self, guild_id: int, user_id: int, moderator_id: int, reason: str) -> int:
@@ -311,6 +327,34 @@ class Database:
             )
             return await cursor.fetchone()
 
+    async def set_music_config(self, guild_id: int, channel_id: int) -> None:
+        async with aiosqlite.connect(self.path) as db:
+            await db.execute(
+                "INSERT INTO music_configs (guild_id, channel_id, created_at) VALUES (?, ?, ?) "
+                "ON CONFLICT(guild_id) DO UPDATE SET channel_id = excluded.channel_id",
+                (guild_id, channel_id, utc_now()),
+            )
+            await db.commit()
+
+    async def get_music_config(self, guild_id: int) -> Optional[tuple]:
+        async with aiosqlite.connect(self.path) as db:
+            cursor = await db.execute("SELECT guild_id, channel_id FROM music_configs WHERE guild_id = ?", (guild_id,))
+            return await cursor.fetchone()
+
+    async def set_afk_config(self, guild_id: int, channel_id: int, timeout_minutes: int) -> None:
+        async with aiosqlite.connect(self.path) as db:
+            await db.execute(
+                "INSERT INTO afk_configs (guild_id, channel_id, timeout_minutes, created_at) VALUES (?, ?, ?, ?) "
+                "ON CONFLICT(guild_id) DO UPDATE SET channel_id = excluded.channel_id, timeout_minutes = excluded.timeout_minutes",
+                (guild_id, channel_id, timeout_minutes, utc_now()),
+            )
+            await db.commit()
+
+    async def get_afk_config(self, guild_id: int) -> Optional[tuple]:
+        async with aiosqlite.connect(self.path) as db:
+            cursor = await db.execute("SELECT guild_id, channel_id, timeout_minutes FROM afk_configs WHERE guild_id = ?", (guild_id,))
+            return await cursor.fetchone()
+
 class ProBot(commands.Bot):
     def __init__(self) -> None:
         super().__init__(command_prefix="!", intents=intents, help_command=None)
@@ -321,6 +365,10 @@ class ProBot(commands.Bot):
         self.join_tracker: defaultdict[int, deque[float]] = defaultdict(deque)
         self.raid_alerted: dict[int, float] = {}
         self.giveaway_tasks: dict[int, asyncio.Task] = {}
+        self.music_queues: defaultdict[int, deque[dict]] = defaultdict(deque)
+        self.music_titles: dict[int, str] = {}
+        self.voice_activity: dict[tuple[int, int], float] = {}
+        self.afk_task: Optional[asyncio.Task] = None
 
     async def setup_hook(self) -> None:
         await self.db.setup()
@@ -331,6 +379,7 @@ class ProBot(commands.Bot):
             if giveaway[3]:
                 self.add_view(GiveawayView(giveaway[0]), message_id=giveaway[3])
             self.schedule_giveaway(giveaway[0], giveaway[6])
+        self.afk_task = asyncio.create_task(self.afk_watcher())
         global_synced = await self.tree.sync()
         log.info("%d comandos globais sincronizados", len(global_synced))
         if GUILD_ID and GUILD_ID.isdigit():
@@ -345,6 +394,36 @@ class ProBot(commands.Bot):
         if old_task and not old_task.done():
             old_task.cancel()
         self.giveaway_tasks[giveaway_id] = asyncio.create_task(finish_giveaway_when_due(giveaway_id, ends_at))
+
+    async def afk_watcher(self) -> None:
+        await self.wait_until_ready()
+        while not self.is_closed():
+            now = time.monotonic()
+            for guild in self.guilds:
+                afk_config = await self.db.get_afk_config(guild.id)
+                if not afk_config:
+                    continue
+                afk_channel = guild.get_channel(afk_config[1])
+                if not isinstance(afk_channel, discord.VoiceChannel):
+                    continue
+                music_config = await self.db.get_music_config(guild.id)
+                music_channel_id = music_config[1] if music_config else None
+                for voice_channel in guild.voice_channels:
+                    if voice_channel.id in {afk_channel.id, music_channel_id}:
+                        continue
+                    for member in list(voice_channel.members):
+                        if member.bot or member.guild_permissions.administrator:
+                            continue
+                        key = (guild.id, member.id)
+                        last_activity = self.voice_activity.setdefault(key, now)
+                        if now - last_activity < afk_config[2] * 60:
+                            continue
+                        try:
+                            await member.move_to(afk_channel, reason=f"AFK automático após {afk_config[2]} minutos")
+                            self.voice_activity[key] = now
+                        except (discord.Forbidden, discord.HTTPException):
+                            log.warning("Não foi possível mover %s para o canal AFK", member.id)
+            await asyncio.sleep(30)
 
     async def on_ready(self) -> None:
         activity = discord.Game(name=os.getenv("BOT_STATUS", "Use /regras"))
@@ -409,6 +488,15 @@ class ProBot(commands.Bot):
             f"Membro: {member} (<@{member.id}>)\nID: `{member.id}`",
             discord.Color.dark_orange(),
         )
+
+    async def on_voice_state_update(self, member: discord.Member, before: discord.VoiceState, after: discord.VoiceState) -> None:
+        if member.bot:
+            return
+        key = (member.guild.id, member.id)
+        if after.channel is not None:
+            self.voice_activity[key] = time.monotonic()
+        else:
+            self.voice_activity.pop(key, None)
 
     async def on_message(self, message: discord.Message) -> None:
         if message.author.bot or not message.guild:
@@ -625,6 +713,59 @@ class VerificationView(discord.ui.View):
         await send_mod_log(interaction.guild, "Membro verificado", f"Membro: {interaction.user.mention}\nCargo: {role.mention}", discord.Color.green())
 
 
+YTDL_OPTIONS = {
+    "format": "bestaudio/best",
+    "noplaylist": True,
+    "quiet": True,
+    "default_search": "ytsearch1",
+}
+
+
+async def resolve_audio(query: str) -> dict:
+    def extract() -> dict:
+        with yt_dlp.YoutubeDL(YTDL_OPTIONS) as ydl:
+            info = ydl.extract_info(query, download=False)
+            if "entries" in info:
+                info = next((entry for entry in info["entries"] if entry), None)
+            if not info or not info.get("url"):
+                raise ValueError("Não encontrei um áudio para essa busca.")
+            return {"url": info["url"], "title": info.get("title", "Áudio sem título"), "webpage_url": info.get("webpage_url", query)}
+
+    return await asyncio.to_thread(extract)
+
+
+async def play_next_music(guild_id: int) -> None:
+    voice_client = discord.utils.get(bot.voice_clients, guild__id=guild_id)
+    if not voice_client or not voice_client.is_connected() or voice_client.is_playing():
+        return
+    queue = bot.music_queues[guild_id]
+    if not queue:
+        bot.music_titles.pop(guild_id, None)
+        return
+    track = queue.popleft()
+    bot.music_titles[guild_id] = track["title"]
+    source = discord.FFmpegPCMAudio(
+        track["url"],
+        executable="ffmpeg",
+        before_options="-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5",
+        options="-vn",
+    )
+
+    def after_play(error: Optional[Exception]) -> None:
+        if error:
+            log.warning("Erro ao reproduzir música: %s", error)
+        future = asyncio.run_coroutine_threadsafe(play_next_music(guild_id), bot.loop)
+        future.add_done_callback(lambda completed: completed.exception() if not completed.cancelled() else None)
+
+    voice_client.play(source, after=after_play)
+
+
+async def get_verified_role(guild: discord.Guild) -> Optional[discord.Role]:
+    config = await bot.db.get_verification_config(guild.id)
+    role_id = config[2] if config else (int(MEMBER_ROLE_ID) if MEMBER_ROLE_ID and MEMBER_ROLE_ID.isdigit() else None)
+    return guild.get_role(role_id) if role_id else None
+
+
 def giveaway_embed(prize: str, winner_count: int, ends_at: str, giveaway_id: int, ended: bool = False, winners: Optional[list[int]] = None) -> discord.Embed:
     if ended:
         winner_text = ", ".join(f"<@{user_id}>" for user_id in (winners or [])) or "Nenhum participante"
@@ -751,6 +892,118 @@ async def send_mod_log(guild: discord.Guild, title: str, description: str, color
             await channel.send(embed=embed)
         except discord.Forbidden:
             log.warning("Sem permissão para enviar logs no canal %s", channel.id)
+
+
+@bot.tree.command(name="configurarmusica", description="Define o canal de voz exclusivo para música dos membros verificados")
+@app_commands.checks.has_permissions(manage_guild=True)
+async def configurarmusica(interaction: discord.Interaction, canal: discord.VoiceChannel) -> None:
+    if not interaction.guild or not interaction.guild.me:
+        await interaction.response.send_message("Este comando só funciona dentro de um servidor.", ephemeral=True)
+        return
+    role = await get_verified_role(interaction.guild)
+    if role is None:
+        await interaction.response.send_message("Configure primeiro `/configurarverificacao` para definir o cargo dos membros verificados.", ephemeral=True)
+        return
+    await interaction.response.defer(ephemeral=True)
+    try:
+        await canal.set_permissions(interaction.guild.default_role, view_channel=False, connect=False, reason="Canal de música exclusivo para verificados")
+        await canal.set_permissions(role, view_channel=True, connect=True, speak=True, use_voice_activation=True, reason="Acesso de membros verificados")
+        await canal.set_permissions(interaction.guild.me, view_channel=True, connect=True, speak=True, reason="Acesso do bot ao canal de música")
+        await bot.db.set_music_config(interaction.guild.id, canal.id)
+    except (discord.Forbidden, discord.HTTPException):
+        await interaction.followup.send("Não consegui configurar as permissões desse canal. Confira Gerenciar Canais.", ephemeral=True)
+        return
+    await interaction.followup.send(f"🎵 Canal de música configurado: {canal.mention}. Apenas membros com {role.mention} terão acesso.", ephemeral=True)
+
+
+@bot.tree.command(name="musica", description="Toca música no canal de voz configurado")
+@app_commands.choices(acao=[
+    app_commands.Choice(name="Tocar", value="tocar"),
+    app_commands.Choice(name="Fila", value="fila"),
+    app_commands.Choice(name="Pular", value="pular"),
+    app_commands.Choice(name="Parar e sair", value="parar"),
+])
+@is_configured_member()
+async def musica(interaction: discord.Interaction, acao: app_commands.Choice[str], busca: Optional[str] = None) -> None:
+    if not interaction.guild or not isinstance(interaction.user, discord.Member):
+        await interaction.response.send_message("Este comando só funciona dentro de um servidor.", ephemeral=True)
+        return
+    music_config = await bot.db.get_music_config(interaction.guild.id)
+    if not music_config:
+        await interaction.response.send_message("A equipe ainda não configurou o canal de música.", ephemeral=True)
+        return
+    configured_channel = interaction.guild.get_channel(music_config[1])
+    if not isinstance(configured_channel, discord.VoiceChannel):
+        await interaction.response.send_message("O canal de música configurado não existe mais.", ephemeral=True)
+        return
+    voice_state = interaction.user.voice
+    if acao.value in {"tocar", "pular", "parar"} and (not voice_state or voice_state.channel != configured_channel):
+        await interaction.response.send_message(f"Entre primeiro no canal de música {configured_channel.mention}.", ephemeral=True)
+        return
+    guild_id = interaction.guild.id
+    voice_client = discord.utils.get(bot.voice_clients, guild__id=guild_id)
+    if acao.value == "tocar":
+        if not busca:
+            await interaction.response.send_message("Informe um link do YouTube ou escreva o que deseja buscar em `busca`.", ephemeral=True)
+            return
+        await interaction.response.defer()
+        try:
+            track = await resolve_audio(busca)
+        except Exception as error:
+            log.warning("Falha ao buscar áudio: %s", error)
+            await interaction.followup.send("Não consegui encontrar esse áudio. Tente outro link ou nome.", ephemeral=True)
+            return
+        try:
+            if voice_client and voice_client.channel != configured_channel:
+                await voice_client.move_to(configured_channel)
+            elif not voice_client:
+                voice_client = await configured_channel.connect()
+            bot.music_queues[guild_id].append(track)
+            was_playing = voice_client.is_playing()
+            if not was_playing:
+                await play_next_music(guild_id)
+            position = len(bot.music_queues[guild_id])
+            status = "começando agora" if not was_playing else f"posição {position} na fila"
+            await interaction.followup.send(f"🎵 **{track['title']}** adicionado ({status}).")
+        except (discord.ClientException, discord.Forbidden, discord.HTTPException):
+            await interaction.followup.send("Não consegui entrar ou reproduzir áudio nesse canal. Confira FFmpeg e as permissões de voz do bot.", ephemeral=True)
+        return
+    if acao.value == "fila":
+        current = bot.music_titles.get(guild_id, "nada tocando")
+        queued = list(bot.music_queues[guild_id])
+        lines = [f"▶️ **Agora:** {current}"]
+        lines.extend(f"{index}. {track['title']}" for index, track in enumerate(queued[:15], 1))
+        await interaction.response.send_message("\n".join(lines), ephemeral=True)
+        return
+    if not voice_client:
+        await interaction.response.send_message("O bot não está conectado ao canal de música.", ephemeral=True)
+        return
+    bot.music_queues[guild_id].clear()
+    if acao.value == "pular":
+        voice_client.stop()
+        await interaction.response.send_message("⏭️ Música pulada.", ephemeral=True)
+    else:
+        bot.music_titles.pop(guild_id, None)
+        voice_client.stop()
+        await voice_client.disconnect()
+        await interaction.response.send_message("⏹️ Reprodução encerrada e o bot saiu do canal.", ephemeral=True)
+
+
+@bot.tree.command(name="configurarafk", description="Configura o canal e o tempo para mover membros inativos")
+@app_commands.checks.has_permissions(manage_guild=True)
+async def configurarafk(interaction: discord.Interaction, canal: discord.VoiceChannel, minutos: app_commands.Range[int, 1, 120] = 5) -> None:
+    if not interaction.guild:
+        await interaction.response.send_message("Este comando só funciona dentro de um servidor.", ephemeral=True)
+        return
+    music_config = await bot.db.get_music_config(interaction.guild.id)
+    if music_config and music_config[1] == canal.id:
+        await interaction.response.send_message("O canal AFK não pode ser o mesmo canal de música.", ephemeral=True)
+        return
+    await bot.db.set_afk_config(interaction.guild.id, canal.id, minutos)
+    await interaction.response.send_message(
+        f"💤 AFK configurado em {canal.mention}: membros inativos por {minutos} minuto(s) serão movidos para lá. O canal de música fica sempre isento.",
+        ephemeral=True,
+    )
 
 
 @bot.tree.command(name="configurarverificacao", description="Configura o canal e o cargo liberado após a verificação")
