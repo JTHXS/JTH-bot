@@ -454,10 +454,98 @@ async def send_mod_log(guild: discord.Guild, title: str, description: str, color
 @bot.tree.command(name="ajuda", description="Mostra os comandos disponíveis")
 async def ajuda(interaction: discord.Interaction) -> None:
     embed = discord.Embed(title="Comandos do bot", color=discord.Color.blurple())
-    embed.add_field(name="Informação", value="`/ping`, `/servidor`, `/usuario`, `/avatar`, `/testboasvindas`, `/enviarregras`, `/painelticket`", inline=False)
+    embed.add_field(name="Informação e comunidade", value="`/ping`, `/servidor`, `/usuario`, `/avatar`, `/regras`, `/enquete`, `/testboasvindas`, `/enviarregras`, `/painelticket`", inline=False)
+    embed.add_field(name="Administração", value="`/anuncio`", inline=False)
     embed.add_field(name="Moderação", value="`/limpar`, `/avisar`, `/avisos`, `/expulsar`, `/banir`, `/desbanir`, `/silenciar`, `/dessilenciar`, `/trancar`, `/destrancar`, `/slowmode`, `/sorteio`", inline=False)
     embed.set_footer(text="Comandos de moderação exigem a permissão apropriada.")
     await interaction.response.send_message(embed=embed, ephemeral=True)
+
+
+@bot.tree.command(name="regras", description="Exibe as regras do servidor")
+async def regras(interaction: discord.Interaction) -> None:
+    embed = discord.Embed(
+        title="📜 Regras do servidor",
+        description=RULES_TEXT,
+        color=discord.Color.from_rgb(88, 101, 242),
+    )
+    embed.set_footer(text="Leia e respeite as regras para participar da comunidade.")
+    await interaction.response.send_message(embed=embed, allowed_mentions=discord.AllowedMentions.none())
+
+
+@bot.tree.command(name="enquete", description="Cria uma enquete com duas ou mais opções")
+@app_commands.describe(
+    pergunta="Pergunta da enquete",
+    opcao1="Primeira opção",
+    opcao2="Segunda opção",
+    opcao3="Terceira opção (opcional)",
+    opcao4="Quarta opção (opcional)",
+)
+async def enquete(
+    interaction: discord.Interaction,
+    pergunta: app_commands.Range[str, 1, 250],
+    opcao1: app_commands.Range[str, 1, 100],
+    opcao2: app_commands.Range[str, 1, 100],
+    opcao3: Optional[app_commands.Range[str, 1, 100]] = None,
+    opcao4: Optional[app_commands.Range[str, 1, 100]] = None,
+) -> None:
+    opcoes = [opcao1, opcao2] + [opcao for opcao in (opcao3, opcao4) if opcao]
+    emojis = ["1️⃣", "2️⃣", "3️⃣", "4️⃣"]
+    descricao = "\n".join(f"{emojis[index]} {opcao}" for index, opcao in enumerate(opcoes))
+    embed = discord.Embed(title="📊 Enquete", description=f"**{pergunta}**\n\n{descricao}", color=discord.Color.blurple())
+    embed.set_footer(text=f"Enquete criada por {interaction.user.display_name} • Reaja com uma opção")
+    mensagem = await interaction.channel.send(embed=embed) if interaction.channel else None
+    if mensagem:
+        for emoji in emojis[:len(opcoes)]:
+            await mensagem.add_reaction(emoji)
+    await interaction.response.send_message("Enquete criada.", ephemeral=True)
+
+
+@bot.tree.command(name="anuncio", description="Publica uma atualização, novidade ou anúncio")
+@app_commands.describe(
+    tipo="Categoria que aparecerá no título do anúncio",
+    mensagem="Texto do anúncio",
+    canal="Canal onde o anúncio será publicado (opcional)",
+)
+@app_commands.choices(tipo=[
+    app_commands.Choice(name="Atualização", value="atualizacao"),
+    app_commands.Choice(name="Novidade", value="novidade"),
+    app_commands.Choice(name="Anúncio geral", value="anuncio"),
+])
+@app_commands.checks.has_permissions(manage_guild=True)
+async def anuncio(
+    interaction: discord.Interaction,
+    tipo: app_commands.Choice[str],
+    mensagem: app_commands.Range[str, 1, 2000],
+    canal: Optional[discord.TextChannel] = None,
+) -> None:
+    destino = canal or interaction.channel
+    if not isinstance(destino, discord.TextChannel):
+        await interaction.response.send_message("Escolha um canal de texto válido.", ephemeral=True)
+        return
+    titulos = {
+        "atualizacao": "🔄 Atualização",
+        "novidade": "✨ Novidade",
+        "anuncio": "📢 Anúncio",
+    }
+    cores = {
+        "atualizacao": discord.Color.blue(),
+        "novidade": discord.Color.green(),
+        "anuncio": discord.Color.gold(),
+    }
+    embed = discord.Embed(
+        title=titulos[tipo.value],
+        description=mensagem,
+        color=cores[tipo.value],
+        timestamp=datetime.now(timezone.utc),
+    )
+    bot_user = interaction.client.user
+    if bot_user:
+        embed.set_author(name=bot_user.display_name, icon_url=bot_user.display_avatar.url)
+        embed.set_footer(text="Enviado pelo bot")
+    else:
+        embed.set_footer(text="Enviado pelo bot")
+    await destino.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
+    await interaction.response.send_message(f"Anúncio publicado em {destino.mention}.", ephemeral=True)
 
 
 @bot.tree.command(name="testboasvindas", description="Envia uma prévia da mensagem de boas-vindas")
