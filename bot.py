@@ -12,10 +12,14 @@ from typing import Optional
 
 import aiosqlite
 import discord
-import yt_dlp
 from discord import app_commands
 from discord.ext import commands
 from dotenv import load_dotenv
+
+try:
+    import yt_dlp
+except ModuleNotFoundError:
+    yt_dlp = None
 
 load_dotenv()
 TOKEN = os.getenv("DISCORD_TOKEN")
@@ -722,6 +726,9 @@ YTDL_OPTIONS = {
 
 
 async def resolve_audio(query: str) -> dict:
+    if yt_dlp is None:
+        raise RuntimeError("A dependência yt-dlp não está instalada no ambiente do bot.")
+
     def extract() -> dict:
         with yt_dlp.YoutubeDL(YTDL_OPTIONS) as ydl:
             info = ydl.extract_info(query, download=False)
