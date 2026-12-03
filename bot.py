@@ -3,6 +3,9 @@ from __future__ import annotations
 import logging
 import os
 import random
+import re
+import time
+from collections import defaultdict, deque
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
@@ -16,6 +19,12 @@ load_dotenv()
 TOKEN = os.getenv("DISCORD_TOKEN")
 GUILD_ID = os.getenv("DISCORD_GUILD_ID")
 MOD_LOG_CHANNEL_ID = os.getenv("MOD_LOG_CHANNEL_ID")
+BLOCKED_WORDS = {word.strip().lower() for word in os.getenv("BLOCKED_WORDS", "").split(",") if word.strip()}
+SPAM_MESSAGE_LIMIT = max(3, int(os.getenv("SPAM_MESSAGE_LIMIT", "6")))
+SPAM_WINDOW_SECONDS = max(3, int(os.getenv("SPAM_WINDOW_SECONDS", "8")))
+SPAM_TIMEOUT_MINUTES = max(1, int(os.getenv("SPAM_TIMEOUT_MINUTES", "10")))
+RAID_JOIN_LIMIT = max(3, int(os.getenv("RAID_JOIN_LIMIT", "5")))
+RAID_WINDOW_SECONDS = max(10, int(os.getenv("RAID_WINDOW_SECONDS", "30")))
 DB_PATH = "data/bot.db"
 
 logging.basicConfig(
@@ -26,6 +35,7 @@ log = logging.getLogger("discord-bot")
 
 intents = discord.Intents.default()
 intents.members = True
+intents.message_content = True
 
 
 def utc_now() -> str:
@@ -90,6 +100,11 @@ class ProBot(commands.Bot):
     def __init__(self) -> None:
         super().__init__(command_prefix="!", intents=intents, help_command=None)
         self.db = Database(DB_PATH)
+        self.message_cache: dict[int, tuple[int, str, int]] = {}
+        self.filtered_message_ids: set[int] = set()
+        self.spam_tracker: defaultdict[tuple[int, int], deque[float]] = defaultdict(deque)
+        self.join_tracker: defaultdict[int, deque[float]] = defaultdict(deque)
+        self.raid_alerted: dict[int, float] = {}
 
     async def setup_hook(self) -> None:
         await self.db.setup()
@@ -106,6 +121,99 @@ class ProBot(commands.Bot):
         activity = discord.Game(name=os.getenv("BOT_STATUS", "Use /ajuda"))
         await self.change_presence(status=discord.Status.online, activity=activity)
         log.info("Online como %s (ID %s)", self.user, self.user.id if self.user else "?")
+
+    async def on_member_join(self, member: discord.Member) -> None:
+        await send_mod_log(
+            member.guild,
+            "Membro entrou",
+            f"Membro: {member.mention} ({member})\nID: `{member.id}`\nConta criada: {discord.utils.format_dt(member.created_at, style='R')}",
+            discord.Color.green(),
+        )
+        now = time.monotonic()
+        joins = self.join_tracker[member.guild.id]
+        joins.append(now)
+        while joins and now - joins[0] > RAID_WINDOW_SECONDS:
+            joins.popleft()
+        if len(joins) >= RAID_JOIN_LIMIT and now - self.raid_alerted.get(member.guild.id, 0) > RAID_WINDOW_SECONDS:
+            self.raid_alerted[member.guild.id] = now
+            await send_mod_log(
+                member.guild,
+                "Possível raid detectado",
+                f"{len(joins)} entradas em {RAID_WINDOW_SECONDS}s. Nenhum membro foi expulso automaticamente; revise os novos membros.",
+                discord.Color.red(),
+            )
+
+    async def on_member_remove(self, member: discord.Member) -> None:
+        await send_mod_log(
+            member.guild,
+            "Membro saiu",
+            f"Membro: {member} (<@{member.id}>)\nID: `{member.id}`",
+            discord.Color.dark_orange(),
+        )
+
+    async def on_message(self, message: discord.Message) -> None:
+        if message.author.bot or not message.guild:
+            return
+        self.message_cache[message.id] = (message.author.id, message.content[:1500], message.channel.id)
+        if len(self.message_cache) > 5000:
+            self.message_cache.pop(next(iter(self.message_cache)))
+        bypass = message.author.guild_permissions.manage_messages or message.author.guild_permissions.administrator
+        lowered = message.content.lower()
+        reason = None
+        if not bypass and re.search(r"(?:https?://|www\.|discord\.gg/|discord\.com/invite/)", lowered):
+            reason = "link bloqueado"
+        elif not bypass and BLOCKED_WORDS and any(word in lowered for word in BLOCKED_WORDS):
+            reason = "palavra bloqueada"
+        if reason:
+            try:
+                self.filtered_message_ids.add(message.id)
+                await message.delete()
+                await send_mod_log(
+                    message.guild,
+                    "Mensagem removida pelo filtro",
+                    f"Autor: {message.author.mention}\nCanal: {message.channel.mention}\nMotivo: {reason}\nConteúdo: `{message.content[:700]}`",
+                    discord.Color.orange(),
+                )
+            except (discord.Forbidden, discord.NotFound):
+                log.warning("Não foi possível remover mensagem filtrada %s", message.id)
+            return
+        if not bypass:
+            key = (message.guild.id, message.author.id)
+            now = time.monotonic()
+            messages = self.spam_tracker[key]
+            messages.append(now)
+            while messages and now - messages[0] > SPAM_WINDOW_SECONDS:
+                messages.popleft()
+            if len(messages) >= SPAM_MESSAGE_LIMIT:
+                try:
+                    until = discord.utils.utcnow() + timedelta(minutes=SPAM_TIMEOUT_MINUTES)
+                    await message.author.timeout(until, reason="Anti-spam automático")
+                    await send_mod_log(
+                        message.guild,
+                        "Anti-spam acionado",
+                        f"Membro: {message.author.mention}\nMensagens: {len(messages)} em {SPAM_WINDOW_SECONDS}s\nTimeout: {SPAM_TIMEOUT_MINUTES} min",
+                        discord.Color.red(),
+                    )
+                except (discord.Forbidden, discord.HTTPException):
+                    log.warning("Não foi possível aplicar timeout anti-spam em %s", message.author.id)
+                messages.clear()
+
+    async def on_message_delete(self, message: discord.Message) -> None:
+        cached = self.message_cache.pop(message.id, None)
+        if message.id in self.filtered_message_ids:
+            self.filtered_message_ids.discard(message.id)
+            return
+        if not message.guild or message.author.bot:
+            return
+        author_id, content, channel_id = cached or (message.author.id, message.content, message.channel.id)
+        channel = message.guild.get_channel(channel_id)
+        channel_text = channel.mention if channel else f"<#{channel_id}>"
+        await send_mod_log(
+            message.guild,
+            "Mensagem apagada",
+            f"Autor: <@{author_id}>\nCanal: {channel_text}\nConteúdo: `{(content or 'conteúdo não disponível')[:1000]}`",
+            discord.Color.dark_grey(),
+        )
 
 bot = ProBot()
 
