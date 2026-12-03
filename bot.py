@@ -93,15 +93,14 @@ class ProBot(commands.Bot):
 
     async def setup_hook(self) -> None:
         await self.db.setup()
+        global_synced = await self.tree.sync()
+        log.info("%d comandos globais sincronizados", len(global_synced))
         if GUILD_ID and GUILD_ID.isdigit():
             guild = discord.Object(id=int(GUILD_ID))
             self.tree.clear_commands(guild=guild)
             self.tree.copy_global_to(guild=guild)
             synced = await self.tree.sync(guild=guild)
             log.info("%d comandos sincronizados no servidor de testes %s", len(synced), GUILD_ID)
-        else:
-            synced = await self.tree.sync()
-            log.info("%d comandos globais sincronizados", len(synced))
 
     async def on_ready(self) -> None:
         activity = discord.Game(name=os.getenv("BOT_STATUS", "Use /ajuda"))
