@@ -24,6 +24,7 @@ MOD_LOG_CHANNEL_ID = os.getenv("MOD_LOG_CHANNEL_ID")
 WELCOME_CHANNEL_ID = os.getenv("WELCOME_CHANNEL_ID")
 RULES_CHANNEL_ID = os.getenv("RULES_CHANNEL_ID")
 SUGGESTIONS_CHANNEL_ID = os.getenv("SUGGESTIONS_CHANNEL_ID", "1547924152164417651")
+COMMANDS_CHANNEL_ID = os.getenv("COMMANDS_CHANNEL_ID", "1547924152164417650")
 WELCOME_IMAGE_URL = os.getenv("WELCOME_IMAGE_URL")
 WELCOME_IMAGE_FILE = os.getenv("WELCOME_IMAGE_FILE", "assets/welcome.gif")
 TICKET_CATEGORY_ID = os.getenv("TICKET_CATEGORY_ID")
@@ -526,7 +527,59 @@ class ProBot(commands.Bot):
     async def on_ready(self) -> None:
         activity = discord.Game(name=os.getenv("BOT_STATUS", "Use /regras"))
         await self.change_presence(status=discord.Status.online, activity=activity)
+        await self.update_commands_channel()
         log.info("Online como %s (ID %s)", self.user, self.user.id if self.user else "?")
+
+    async def update_commands_channel(self) -> None:
+        if not COMMANDS_CHANNEL_ID.isdigit():
+            return
+        channel = self.get_channel(int(COMMANDS_CHANNEL_ID))
+        if not isinstance(channel, discord.TextChannel):
+            return
+        embed = discord.Embed(
+            title="📚 Comandos do servidor",
+            description="Lista atualizada automaticamente pelo bot.",
+            color=discord.Color.blurple(),
+        )
+        embed.add_field(
+            name="👥 Comandos para membros",
+            value=(
+                "`/ping` — latência do bot\n"
+                "`/servidor` — informações do servidor\n"
+                "`/usuario` — informações de um usuário\n"
+                "`/avatar` — avatar de um usuário\n"
+                "`/regras` — botão para abrir as regras\n"
+                "`/dado` — rolar um dado\n"
+                "`/moeda` — cara ou coroa\n"
+                "`/escolher` — escolher uma opção\n"
+                "`/sugestao` — enviar sugestão no canal próprio\n"
+                "`/statusbot` — status básico do bot"
+            ),
+            inline=False,
+        )
+        embed.add_field(
+            name="🛡️ Comandos da equipe",
+            value=(
+                "`/enquete` · `/anuncio` · `/sorteio` · `/limpar`\n"
+                "`/avisar` · `/avisos` · `/expulsar` · `/banir`\n"
+                "`/desbanir` · `/silenciar` · `/dessilenciar`\n"
+                "`/trancar` · `/destrancar` · `/slowmode`\n"
+                "`/configurarverificacao` · `/configurarautorole`\n"
+                "`/configurarafk` · `/painelticket` · `/enviarregras`\n"
+                "`/testboasvindas` · `/prioridadeticket`"
+            ),
+            inline=False,
+        )
+        embed.set_footer(text="Membros precisam do cargo autorizado para usar os comandos públicos.")
+        marker = "<!-- saskai-command-list -->"
+        try:
+            async for message in channel.history(limit=50):
+                if message.author == self.user and marker in message.content:
+                    await message.edit(content=marker, embed=embed, allowed_mentions=discord.AllowedMentions.none())
+                    return
+            await channel.send(content=marker, embed=embed, allowed_mentions=discord.AllowedMentions.none())
+        except (discord.Forbidden, discord.HTTPException):
+            log.warning("Não foi possível atualizar o canal de comandos %s", channel.id)
 
     async def on_member_join(self, member: discord.Member) -> None:
         if UNVERIFIED_ROLE_ID.isdigit() and member.guild.me:

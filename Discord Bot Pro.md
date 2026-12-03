@@ -24,6 +24,7 @@ Bot de Discord em Python com comandos slash, moderação e histórico de advert�
 - `/prioridadeticket` define prioridade baixa, normal, alta ou urgente em tickets abertos.
 - `/statusbot` mostra latência, servidores, banco e tarefas automáticas.
 - Backup local periódico do SQLite em `data/backups/`, mantendo os sete arquivos mais recentes.
+- Atualização automática da lista de comandos no canal definido por `COMMANDS_CHANNEL_ID`.
 - Respostas de erro amigáveis e dados persistentes em `data/bot.db`.
 
 ## 1. Criar o bot no Discord
@@ -112,6 +113,8 @@ python test_bot.py
 ```
 
 As alterações de `/configurarverificacao`, `/configurarafk` e `/configurarautorole` são salvas em uma auditoria SQLite e também enviadas ao canal de moderação quando `MOD_LOG_CHANNEL_ID` estiver configurado.
+
+O canal de comandos padrão é `1547924152164417650`. Quando o bot fica online, ele cria ou atualiza uma única mensagem nesse canal com a lista de comandos para membros e equipe.
 
 ### Proteções automáticas
 
