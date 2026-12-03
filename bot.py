@@ -137,7 +137,7 @@ async def ajuda(interaction: discord.Interaction) -> None:
 
 @bot.tree.command(name="ping", description="Verifica a latência do bot")
 async def ping(interaction: discord.Interaction) -> None:
-    await interaction.response.send_message(f"Pong! Latência: **{round(bot.latency * 1000)} ms**", ephemeral=True)
+    await interaction.response.send_message(f"atualmente a latência do servidor é: **{round(bot.latency * 1000)} ms**", ephemeral=True)
 
 
 @bot.tree.command(name="servidor", description="Exibe informações do servidor")
