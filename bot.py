@@ -19,6 +19,8 @@ load_dotenv()
 TOKEN = os.getenv("DISCORD_TOKEN")
 GUILD_ID = os.getenv("DISCORD_GUILD_ID")
 MOD_LOG_CHANNEL_ID = os.getenv("MOD_LOG_CHANNEL_ID")
+WELCOME_CHANNEL_ID = os.getenv("WELCOME_CHANNEL_ID")
+RULES_CHANNEL_ID = os.getenv("RULES_CHANNEL_ID")
 BLOCKED_WORDS = {word.strip().lower() for word in os.getenv("BLOCKED_WORDS", "").split(",") if word.strip()}
 SPAM_MESSAGE_LIMIT = max(3, int(os.getenv("SPAM_MESSAGE_LIMIT", "6")))
 SPAM_WINDOW_SECONDS = max(3, int(os.getenv("SPAM_WINDOW_SECONDS", "8")))
@@ -123,6 +125,29 @@ class ProBot(commands.Bot):
         log.info("Online como %s (ID %s)", self.user, self.user.id if self.user else "?")
 
     async def on_member_join(self, member: discord.Member) -> None:
+        if WELCOME_CHANNEL_ID and WELCOME_CHANNEL_ID.isdigit():
+            welcome_channel = member.guild.get_channel(int(WELCOME_CHANNEL_ID))
+            if isinstance(welcome_channel, discord.TextChannel):
+                embed = discord.Embed(
+                    title="✨ Seja muito bem-vindo(a)!",
+                    description=(
+                        f"Olá, {member.mention}! É um prazer ter você com a gente.\n\n"
+                        "Explore os canais, leia as regras e aproveite o servidor."
+                    ),
+                    color=discord.Color.from_rgb(88, 101, 242),
+                )
+                embed.set_thumbnail(url=member.display_avatar.url)
+                embed.add_field(name="👤 Membro", value=member.mention)
+                embed.add_field(name="👥 Membros", value=str(member.guild.member_count or "—"))
+                embed.add_field(name="📅 Conta criada", value=discord.utils.format_dt(member.created_at, style="D"))
+                embed.set_footer(text=f"Bem-vindo(a) à comunidade {member.guild.name}!")
+                view = discord.ui.View(timeout=None)
+                if RULES_CHANNEL_ID and RULES_CHANNEL_ID.isdigit():
+                    view.add_item(discord.ui.Button(label="📜 Ler as regras", style=discord.ButtonStyle.link, url=f"https://discord.com/channels/{member.guild.id}/{RULES_CHANNEL_ID}"))
+                try:
+                    await welcome_channel.send(content=f"Bem-vindo(a), {member.mention}!", embed=embed, view=view, allowed_mentions=discord.AllowedMentions(users=[member]))
+                except discord.Forbidden:
+                    log.warning("Sem permissão para enviar boas-vindas no canal %s", welcome_channel.id)
         await send_mod_log(
             member.guild,
             "Membro entrou",
