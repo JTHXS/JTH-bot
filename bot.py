@@ -95,6 +95,7 @@ class ProBot(commands.Bot):
         await self.db.setup()
         if GUILD_ID and GUILD_ID.isdigit():
             guild = discord.Object(id=int(GUILD_ID))
+            self.tree.clear_commands(guild=guild)
             self.tree.copy_global_to(guild=guild)
             synced = await self.tree.sync(guild=guild)
             log.info("%d comandos sincronizados no servidor de testes %s", len(synced), GUILD_ID)
@@ -137,7 +138,7 @@ async def ajuda(interaction: discord.Interaction) -> None:
 
 @bot.tree.command(name="ping", description="Verifica a latência do bot")
 async def ping(interaction: discord.Interaction) -> None:
-    await interaction.response.send_message(f"atualmente a latência do servidor é: **{round(bot.latency * 1000)} ms**", ephemeral=True)
+    await interaction.response.send_message(f"Pong! Latência: **{round(bot.latency * 1000)} ms**", ephemeral=True)
 
 
 @bot.tree.command(name="servidor", description="Exibe informações do servidor")
